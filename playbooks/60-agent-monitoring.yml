@@ -17,11 +17,14 @@
   become: true
   gather_facts: false
 
-  vars:
-    # Unique, so an earlier run's line cannot be mistaken for this one's.
-    mon_token: "ser5-deploy-{{ lookup('pipe', 'date +%s') }}"
-
   tasks:
+    # Unique, so an earlier run's line cannot be mistaken for this one's. Set
+    # as a fact: a play variable would run the lookup again at every use, and
+    # the probe and the search for its line would not share one value.
+    - name: Choose the token of this run's probe
+      ansible.builtin.set_fact:
+        mon_token: "ser5-deploy-{{ now(utc=true, fmt='%s') }}"
+
     # --- Guards -------------------------------------------------------------
     - name: Look for the phases this one builds on
       ansible.builtin.stat:
@@ -80,7 +83,10 @@
           - "This is validation V5 failing. Nothing was changed."
 
     # --- Audit --------------------------------------------------------------
-    - name: Cap the audit log
+    # flush and freq: auditd as shipped hands records to the file fifty at a
+    # time, so on a quiet machine a notification could wait for unrelated
+    # records to arrive. One at a time, and still without waiting for the disk.
+    - name: Cap the audit log and write each record at once
       ansible.builtin.lineinfile:
         path: /etc/audit/auditd.conf
         regexp: '^\s*{{ item.key }}\s*='
@@ -89,6 +95,8 @@
         - { key: max_log_file, value: "{{ agent_audit_max_file_mb }}" }
         - { key: num_logs, value: "{{ agent_audit_num_logs }}" }
         - { key: max_log_file_action, value: ROTATE }
+        - { key: flush, value: INCREMENTAL_ASYNC }
+        - { key: freq, value: 1 }
         - { key: space_left_action, value: SYSLOG }
         - { key: admin_space_left_action, value: SUSPEND }
         - { key: disk_full_action, value: SUSPEND }
@@ -96,6 +104,20 @@
       loop_control:
         label: "{{ item.key }}"
       notify: Reload the auditd configuration
+
+    # Loading the rules twice fails with "Rule exists" unless the set starts
+    # by deleting what is loaded; starting auditd already loads them once.
+    - name: Make loading the audit rules repeatable
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/00-ser5-reset.rules
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          ## Managed by omarchy-agent-ser5 (playbooks/60-agent-monitoring.yml).
+          ## Delete the loaded rules first, so the set can be loaded again.
+          -D
+      notify: Load audit rules
 
     - name: Install the audit rules for the agent
       ansible.builtin.template:
@@ -176,8 +198,9 @@
       loop:
         - { path: /etc/ser5, group: root, mode: "0755" }
         - { path: /etc/ser5/phases, group: root, mode: "0755" }
-        # The admin reads it without sudo; the agent cannot.
-        - { path: /var/log/ser5, group: wheel, mode: "0750" }
+        # The admin reads it without sudo; the agent cannot. Set-group-ID, so
+        # the files root creates in it, rotated logs included, belong to wheel.
+        - { path: /var/log/ser5, group: wheel, mode: "2750" }
       loop_control:
         label: "{{ item.path }}"
 
@@ -239,6 +262,18 @@
         state: started
       when: not ansible_check_mode
 
+    # A log created before the directory handed its group down.
+    - name: Let the admin group read the notification log
+      ansible.builtin.file:
+        path: /var/log/ser5/agent-notify.log
+        state: touch
+        owner: root
+        group: wheel
+        mode: "0640"
+        access_time: preserve
+        modification_time: preserve
+      when: not ansible_check_mode
+
     # --- Prove it end to end ------------------------------------------------
     - name: Do something the agent must not, as the agent
       ansible.builtin.command:
@@ -248,9 +283,11 @@
       failed_when: false
       when: not ansible_check_mode
 
+    # The line holds the program as it was started, /usr/bin/sudo: systemd
+    # resolves the name before it runs it. The token is what identifies it.
     - name: Wait for the notification
       ansible.builtin.command:
-        argv: [grep, -c, " WARN privilege sudo -n true {{ mon_token }}", /var/log/ser5/agent-notify.log]
+        argv: [grep, -c, "sudo -n true {{ mon_token }}", /var/log/ser5/agent-notify.log]
       register: mon_notified
       changed_when: false
       failed_when: false

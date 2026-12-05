@@ -138,7 +138,7 @@ ssh-keygen -R "$SER5_IP"
    for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done
    ```
 
-7. **First connection.** Unlock Proton Pass first. Set the SER5's address once, replacing `<LAN-IP>` with the address from step 6; every later command on the Mac reuses it.
+7. **First connection.** Unlock Proton Pass first. In the router, reserve the address from step 6 for the SER5 (a DHCP reservation, also called a static lease): without it the address can change after a shutdown, and the Mac then no longer finds the SER5 or knows its host key. Set the SER5's address once, replacing `<LAN-IP>` with the address from step 6; every later command on the Mac reuses it.
 
    **On the Mac:**
 
@@ -486,7 +486,7 @@ Done when all ten lines of the acceptance test hold. The reboots in it are start
 
 ## Phase 6 — Scheduled checks
 
-1. Schedule the sanity check: daily, and five minutes after every package update.
+1. Schedule the sanity check: daily, three minutes after every start, and five minutes after every package update.
 
    **On the Mac:**
 
@@ -520,7 +520,7 @@ Done when all ten lines of the acceptance test hold. The reboots in it are start
    omarchy update
    ```
 
-   After the reboot, **on the SER5:**
+   The check runs three minutes after the start. Wait five, then **on the SER5:**
 
    ```bash
    cat /var/log/ser5/sanity-latest.txt
@@ -562,7 +562,7 @@ Records what `agent` does and writes what needs your attention to a log file on 
    sudo ser5-agent-run curl -sS -o /dev/null https://example.org
    ```
 
-   The first two each write one line within a few seconds. The third writes none: it is allowed. Replace `192.168.1.1` with your router's address if it differs.
+   The first two each write one line within a few seconds. The third writes none: it is allowed. A line identical to one written in the last 60 seconds, by the sanity check for instance, is not repeated; a count follows instead when the minute is over. Replace `192.168.1.1` with your router's address if it differs.
 
 3. Read the summary; the allowed request shows there.
 

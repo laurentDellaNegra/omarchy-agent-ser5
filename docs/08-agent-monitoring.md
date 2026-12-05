@@ -34,7 +34,7 @@ No package is installed. `auditd` is part of Arch's `audit` package, which PAM a
 A line looks like this:
 
 ```
-2026-12-02T21:14:03Z WARN privilege sudo -n true
+2026-12-02T21:14:03Z WARN privilege /usr/bin/sudo -n true
 ```
 
 UTC time, level, kind, detail. Text the agent controls is escaped, so it cannot forge a line. Identical events within 60 seconds are written once, followed by a line with the count.

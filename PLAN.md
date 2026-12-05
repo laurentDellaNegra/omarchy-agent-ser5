@@ -196,7 +196,7 @@ Omarchy changes the system on every update: package scriptlets overwrite a few `
 
 - Every control is a separate file Omarchy does not ship: `00-ser5-*.conf`, `99-zz-ser5-*.conf`, `ser5-*.service`.
 - `ser5-sanity-check` tests behaviour, not just file presence: it runs probes as `agent` (sudo, `pkexec`, reading `/home/laurent`, reaching the gateway, the public IP it exits from).
-- It runs daily from a timer, and five minutes after every pacman transaction from a pacman hook, which covers `omarchy update`. Omarchy's own `post-update` hook is not used: it runs as the admin without root, and not at all when pacman is run directly.
+- It runs daily from a timer, three minutes after every start, and five minutes after every pacman transaction from a pacman hook, which covers `omarchy update`. Omarchy's own `post-update` hook is not used: it runs as the admin without root, and not at all when pacman is run directly.
 - Updates are manual: `omarchy update`, from your desktop or over SSH. Omarchy snapshots first; the Limine menu boots the previous snapshot if an update goes wrong. The reboot after an update needs nobody at the SER5.
 - The setup is checked against one release, 4.6.0 (`expected_omarchy_version` in `vars.yml`). Preflight fails on any other. After an update to a later release the sanity check warns until that value is raised; that is the moment to read the release notes against the audit.
 - A weekly timer logs pending updates and `arch-audit` results. Nothing is applied automatically.

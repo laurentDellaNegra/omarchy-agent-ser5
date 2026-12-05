@@ -63,7 +63,7 @@
         state: directory
         owner: root
         group: wheel
-        mode: "0750"
+        mode: "2750"
 
     - name: Start tailscaled at every boot
       ansible.builtin.systemd:

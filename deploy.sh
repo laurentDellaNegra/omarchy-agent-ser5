@@ -15,7 +15,7 @@ set -euo pipefail
 #   agent       restricted user, sandbox, virtual display
 #   vpn         Mullvad with lockdown, firewall table; asks for the account number
 #   tailscale   Tailscale through lockdown, watchdog; asks for an auth key
-#   verify      schedules the sanity check: daily and after updates
+#   verify      schedules the sanity check: daily, after starts and updates
 #   monitor     agent audit rules, notification log, report command
 #
 # --check   dry run, for preflight, core and verify. For preflight it runs
@@ -221,7 +221,7 @@ case "$PHASE" in
         if [[ -n "$CHECK_FLAG" ]]; then
             echo "==> Verify dry run complete. Nothing was changed."
         else
-            echo "==> The sanity check now runs daily and five minutes after every package update."
+            echo "==> The sanity check now runs daily, after every start, and five minutes after every package update."
             echo "    Its last report, ON THE SER5: cat /var/log/ser5/sanity-latest.txt"
         fi
         ;;

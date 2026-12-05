@@ -1,0 +1,16 @@
+# Managed by omarchy-agent-ser5 (playbooks/50-sanity-check.yml).
+#
+# The daily timer does not run after a reboot, and a reboot inside the five
+# minutes that follow an update cancels the run the pacman hook had planned.
+# This timer covers both: one run after every start, once Mullvad and
+# Tailscale have had time to connect.
+[Unit]
+Description=Check the ser5 hardening a few minutes after every start
+
+[Timer]
+OnBootSec=3min
+AccuracySec=30s
+Unit=ser5-sanity-check.service
+
+[Install]
+WantedBy=timers.target

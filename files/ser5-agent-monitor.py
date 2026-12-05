@@ -205,6 +205,10 @@ class AuditEvent:
         syscall = self.first("SYSCALL")
         return syscall.get("uid", "") if syscall else ""
 
+    def succeeded(self):
+        syscall = self.first("SYSCALL")
+        return bool(syscall) and syscall.get("success", "") == "yes"
+
     def exe(self):
         syscall = self.first("SYSCALL")
         return audit_value(syscall.get("exe", "")) if syscall else ""
@@ -617,6 +621,10 @@ def report(config, hours):
             return
         key = event.key()
         if key == classifier.exec_key:
+            # A failed attempt is mostly the search along PATH, and is
+            # recorded under the name of the program that made it.
+            if not event.succeeded():
+                return
             totals["programs started"] += 1
             programs[clean(event.exe() or "?", 120)] += 1
         elif key == classifier.denied_key:

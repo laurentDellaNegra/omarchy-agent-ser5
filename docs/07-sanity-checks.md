@@ -38,6 +38,7 @@ It tests behaviour where it can. A file being present says little; `sudo` being 
 After `./deploy.sh verify`:
 
 - **Daily**, from `ser5-sanity-check.timer`.
+- **Three minutes after every start**, from `ser5-sanity-after-boot.timer`. A reboot inside the five minutes below cancels that run; this one replaces it.
 - **Five minutes after every package transaction**, from the pacman hook `/etc/pacman.d/hooks/zz-ser5-sanity.hook`. This covers `omarchy update`. Omarchy's own `post-update` hook is not used: it runs as you, without root, and not at all for a plain `pacman` run.
 
 The scheduled run writes its report to `/var/log/ser5/sanity-latest.txt`. When a check fails, `ser5-sanity-check.service` shows in `systemctl --failed` and, once Phase 7 is deployed, one `ERROR sanity` line is added to the notification log.
@@ -50,7 +51,7 @@ The scheduled run writes its report to `/var/log/ser5/sanity-latest.txt`. When a
 
 ## Checks only you can make
 
-Printed at the end of every run: the router forwards no port, the host key your Mac trusts is the machine's, you can still log in at its screen, and the tailnet policy grants only TCP 2222.
+Printed at the end of every run: the router forwards no port, the host key your Mac trusts is the machine's, you can still log in at its screen, and the tailnet policy grants this machine nothing.
 
 ## Testing the check itself
 

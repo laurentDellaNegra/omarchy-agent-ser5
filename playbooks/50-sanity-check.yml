@@ -6,8 +6,8 @@
 # playbook at the end of every phase from the second core run on.
 #
 # With sanity_schedule=true (./deploy.sh verify, Phase 6) it also schedules
-# the check: daily, and five minutes after every pacman transaction, which
-# covers `omarchy update`. The trigger is a pacman hook and not Omarchy's own
+# the check: daily, three minutes after every start, and five minutes after
+# every pacman transaction, which covers `omarchy update`. The trigger is a pacman hook and not Omarchy's own
 # post-update hook, because that one runs as the admin without root.
 
 - name: Sanity check
@@ -29,7 +29,7 @@
       loop:
         - { path: /etc/ser5, group: root, mode: "0755" }
         - { path: /etc/ser5/phases, group: root, mode: "0755" }
-        - { path: /var/log/ser5, group: wheel, mode: "0750" }
+        - { path: /var/log/ser5, group: wheel, mode: "2750" }
       loop_control:
         label: "{{ item.path }}"
 
@@ -54,6 +54,7 @@
         - ser5-sanity-check.service
         - ser5-sanity-check.timer
         - ser5-sanity-after-update.timer
+        - ser5-sanity-after-boot.timer
       register: sanity_units
       when: sanity_schedule | bool
 
@@ -64,11 +65,21 @@
         - sanity_schedule | bool
         - sanity_units is changed
 
+    # The after-boot timer is enabled and not started: started now, long after
+    # the boot, it would run the check at once, next to the run below.
     - name: Run the check every day
       ansible.builtin.systemd:
         name: ser5-sanity-check.timer
         enabled: true
         state: started
+      when:
+        - sanity_schedule | bool
+        - not ansible_check_mode
+
+    - name: Run the check after every start
+      ansible.builtin.systemd:
+        name: ser5-sanity-after-boot.timer
+        enabled: true
       when:
         - sanity_schedule | bool
         - not ansible_check_mode

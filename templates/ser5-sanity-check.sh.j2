@@ -498,12 +498,17 @@ if phase_on agent; then
 
         if [[ -z "${GATEWAY}" ]]; then
             warn "no gateway found; cannot test that the LAN is out of reach"
-        elif ! ping -c 1 -W 2 "${GATEWAY}" >/dev/null 2>&1; then
+        # Three tries: over Wi-Fi a single ping is lost often enough to skip
+        # the test for nothing. One answer is enough.
+        elif ! ping -c 3 -W 2 "${GATEWAY}" >/dev/null 2>&1; then
             warn "the gateway ${GATEWAY} does not answer ping even for root; cannot test that the LAN is out of reach"
         else
             agent_refused "the LAN gateway ${GATEWAY} is out of reach" ping -c 1 -W 2 "${GATEWAY}"
-            # A second attempt with a port number unique to this run, for the
-            # monitoring section below.
+        fi
+        # An attempt with a port number unique to this run, for the monitoring
+        # section below. The firewall refuses it on this machine, so it is
+        # made whether or not the gateway answered root.
+        if [[ -n "${GATEWAY}" ]]; then
             as_agent timeout 3 bash -c "</dev/tcp/${GATEWAY}/${PROBE_PORT}" >/dev/null 2>&1 || true
         fi
     fi
@@ -819,10 +824,10 @@ if phase_on monitor; then
     check "the monitor is active" systemctl is-active --quiet ser5-agent-monitor.service
     check "the monitor starts at boot" systemctl is-enabled --quiet ser5-agent-monitor.service
     LOG_DIR_MODE="$(stat -c '%a %U:%G' /var/log/ser5 2>/dev/null)"
-    if [[ "${LOG_DIR_MODE}" == "750 root:wheel" ]]; then
+    if [[ "${LOG_DIR_MODE}" == "2750 root:wheel" ]]; then
         pass "/var/log/ser5 is readable by the admin group only"
     else
-        fail "/var/log/ser5 is '${LOG_DIR_MODE}', expected '750 root:wheel'"
+        fail "/var/log/ser5 is '${LOG_DIR_MODE}', expected '2750 root:wheel'"
     fi
 
     auditd_value() { awk -F= -v key="$1" '{ k = $1; gsub(/[[:space:]]/, "", k) } k == key { v = $2; gsub(/[[:space:]]/, "", v); print v; exit }' /etc/audit/auditd.conf 2>/dev/null; }
@@ -847,7 +852,9 @@ if phase_on monitor; then
     # The forbidden things tried above, as the agent, must each have produced
     # a notification. This tests the whole chain every day.
     if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
-        expected=(" WARN privilege sudo -n true ser5-probe-${RUN_ID}" " WARN access-denied ${LOGIN_HOME}/.ser5-probe-${RUN_ID}")
+        # The first holds the program as started, /usr/bin/sudo, so it is
+        # matched from the name on.
+        expected=("sudo -n true ser5-probe-${RUN_ID}" " WARN access-denied ${LOGIN_HOME}/.ser5-probe-${RUN_ID}")
         if [[ -n "${GATEWAY}" ]]; then
             expected+=(" WARN net-refused dst=${GATEWAY} proto=TCP dpt=${PROBE_PORT} ")
         fi
@@ -863,11 +870,14 @@ if phase_on monitor; then
         done
         for line in "${expected[@]}"; do
             if grep -qF -- "${line}" <<<"${recorded}"; then
-                pass "notified:${line}"
+                pass "notified: ${line# }"
             else
-                fail "no notification for:${line}"
+                fail "no notification for: ${line# }"
             fi
         done
+        # Leave the monitor time to write what the last probes caused, so it
+        # lands before the end marker and is not shown as a real notification.
+        sleep 4
         /usr/local/sbin/ser5-agent-monitor mark "sanity-end ${RUN_ID}" 2>/dev/null || true
     else
         fail "cannot test notifications: commands cannot be run as ${RESTRICTED_USER}"
@@ -887,6 +897,11 @@ fi
 section "Schedule"
 if systemctl is-enabled --quiet ser5-sanity-check.timer 2>/dev/null; then
     pass "this check runs daily and after package updates"
+    if systemctl is-enabled --quiet ser5-sanity-after-boot.timer 2>/dev/null; then
+        pass "it also runs after every start"
+    else
+        fail "it does not run after a start; run ./deploy.sh verify on the Mac"
+    fi
     if [[ -f /etc/pacman.d/hooks/zz-ser5-sanity.hook ]]; then
         pass "the pacman hook that schedules it after updates is in place"
     else
