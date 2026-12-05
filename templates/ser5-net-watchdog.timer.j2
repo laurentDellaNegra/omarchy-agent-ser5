@@ -1,0 +1,11 @@
+# Managed by omarchy-agent-ser5 (playbooks/40-remote-access.yml).
+[Unit]
+Description=Run the remote access watchdog every two minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

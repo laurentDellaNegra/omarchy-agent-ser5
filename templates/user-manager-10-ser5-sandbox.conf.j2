@@ -1,0 +1,12 @@
+# Managed by omarchy-agent-ser5 (playbooks/20-agent-user.yml).
+#
+# Sandbox of the systemd manager of {{ restricted_user }}. Every unit it starts,
+# the virtual display included, inherits these settings.
+# The list comes from agent_sandbox in vars.yml.
+[Service]
+{% for key, value in agent_sandbox | dictsort %}
+{{ key }}={{ value }}
+{% endfor %}
+{% for path in [login_home] + agent_inaccessible_paths %}
+InaccessiblePaths=-{{ path }}
+{% endfor %}

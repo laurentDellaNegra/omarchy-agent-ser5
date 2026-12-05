@@ -1,0 +1,12 @@
+## Managed by omarchy-agent-ser5 (playbooks/60-agent-monitoring.yml).
+##
+## Records what {{ restricted_user }} (UID {{ restricted_uid }}) does, from the kernel, where the
+## agent cannot edit or read it. The rules match that UID only.
+
+## Every program the agent starts, with its arguments.
+-a always,exit -F arch=b64 -S execve,execveat -F uid={{ restricted_uid }} -k ser5_agent_exec
+-a always,exit -F arch=b32 -S execve,execveat -F uid={{ restricted_uid }} -k ser5_agent_exec
+
+## File access the agent is refused.
+-a always,exit -F arch=b64 -S open,openat,openat2,creat,truncate,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,rmdir,chmod,fchmodat,chown,fchownat,lchown -F exit=-EACCES -F uid={{ restricted_uid }} -k ser5_agent_denied
+-a always,exit -F arch=b64 -S open,openat,openat2,creat,truncate,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,rmdir,chmod,fchmodat,chown,fchownat,lchown -F exit=-EPERM -F uid={{ restricted_uid }} -k ser5_agent_denied

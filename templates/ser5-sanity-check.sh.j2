@@ -1,0 +1,920 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/50-sanity-check.yml).
+#
+# Reports whether the controls this repository applies still hold. It changes
+# nothing. Run it as root, on the SER5: sudo ser5-sanity-check
+#
+# It tests every phase that has been deployed: each playbook leaves a marker in
+# /etc/ser5/phases, and a phase with a marker must pass in full. Where it can,
+# it tests behaviour and not just files: it runs forbidden commands as the
+# restricted user and expects them to be refused.
+#
+#   --notify   also write one line to the agent notification log when a check
+#              fails; used by the daily timer
+set -uo pipefail
+
+NOTIFY_ON_FAILURE=0
+if [[ "${1:-}" == "--notify" ]]; then
+    NOTIFY_ON_FAILURE=1
+fi
+
+OMARCHY_EXPECTED="{{ expected_omarchy_version }}"
+DISK_ENCRYPTED="{{ disk_encrypted | bool | lower }}"
+SSH_PORT="{{ ssh_port }}"
+LOGIN_USER="{{ login_user }}"
+RESTRICTED_USER="{{ restricted_user }}"
+RESTRICTED_UID="{{ restricted_uid }}"
+AGENT_BLOCKED=({% for cidr in agent_blocked_ipv4 + agent_blocked_ipv6 %}"{{ cidr }}" {% endfor %})
+SANDBOX_EXPECTED=({% for key, value in agent_sandbox | dictsort %}"{{ key }}={{ value }}" {% endfor %})
+SANDBOX_STANDARD=(NoNewPrivileges PrivateTmp ProtectProc ProtectKernelLogs ProtectKernelModules RestrictSUIDSGID LimitCORE)
+AGENT_HIDDEN=({% for path in agent_inaccessible_paths %}"{{ path }}" {% endfor %})
+VNC_PORT="{{ agent_display_vnc_port }}"
+MULLVAD_GROUP="{{ mullvad_socket_group }}"
+MULLVAD_IFACE="{{ mullvad_interface }}"
+CT_MARK="{{ mullvad_ct_mark }}"
+DISABLE_IPV6="{{ disable_ipv6 | bool | ternary('1', '0') }}"
+VPN_CHECK_URL="{{ vpn_check_url }}"
+VPN_CHECK_EXPECT="{{ vpn_check_expect }}"
+TS_IFACE="{{ tailscale_interface }}"
+TS_HOSTNAME="{{ tailscale_hostname }}"
+TS_TAG="{{ tailscale_tag }}"
+AUDIT_MAX_MB="{{ agent_audit_max_file_mb }}"
+AUDIT_NUM_LOGS="{{ agent_audit_num_logs }}"
+JOURNAL_MAX="{{ journal_max_use }}"
+NOTIFY_MAX_MB="{{ agent_notify_max_mb }}"
+NOTIFY_KEEP="{{ agent_notify_keep }}"
+
+# Unique to this run, so its probes can be told apart in the notification log.
+RUN_ID="$(date +%s)-$$"
+PROBE_PORT=$((20000 + RANDOM % 20000))
+AGENT_CAN_RUN=0
+SSH_ALLOW_TCP_FORWARDING="{{ ssh_allow_tcp_forwarding }}"
+SSH_PERMIT_OPEN="{{ ssh_permit_open }}"
+MASKED_UNITS=({% for unit in disabled_units %}"{{ unit }}" {% endfor %})
+SYSCTL_EXPECTED=({% for key, value in sysctl_hardening | dictsort %}"{{ key }}={{ value }}" {% endfor %})
+
+PASS_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+
+section() { printf '\n== %s ==\n' "$1"; }
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$1"; }
+warn() { WARN_COUNT=$((WARN_COUNT + 1)); printf '[WARN] %s\n' "$1"; }
+fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '[FAIL] %s\n' "$1"; }
+
+# check "<what must be true>" command...
+check() {
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi
+}
+
+# command | grep_all [grep options] pattern
+# In place of "command | grep -q": grep -q stops reading at its first match,
+# the command is then killed by SIGPIPE, and pipefail turns a match into a
+# failure. This reads all of the output before it searches.
+grep_all() {
+    local text
+    text="$(cat)"
+    grep -q "$@" <<<"${text}"
+}
+
+phase_on() { [[ -e "/etc/ser5/phases/$1" ]]; }
+
+# Runs a command as the restricted user, inside its sandbox.
+as_agent() { timeout 40 /usr/local/sbin/ser5-agent-run "$@" </dev/null; }
+
+# agent_refused "<what must be refused>" command...
+agent_refused() {
+    local label="$1"
+    shift
+    if as_agent "$@" >/dev/null 2>&1; then fail "NOT refused: ${label}"; else pass "${label}"; fi
+}
+
+# OpenSSH 9 prints keywords in lower case, OpenSSH 10 in CamelCase.
+sshd_value() {
+    awk -v key="$1" 'tolower($1) == key { $1 = ""; sub(/^ /, ""); print; exit }' <<<"$SSHD_EFFECTIVE"
+}
+
+sshd_is() {
+    local key="$1" want="$2" got
+    got="$(sshd_value "$key")"
+    if [[ "${got,,}" == "${want,,}" ]]; then
+        pass "sshd ${key} is ${want}"
+    else
+        fail "sshd ${key} is '${got}', expected '${want}'"
+    fi
+}
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "[FAIL] Run this check as root, on the SER5: sudo ser5-sanity-check"
+    exit 2
+fi
+
+# ---------------------------------------------------------------------------
+section "Platform"
+OMARCHY_INSTALLED="$(pacman -Q omarchy 2>/dev/null | awk '{ print $2 }')"
+if [[ -z "${OMARCHY_INSTALLED}" ]]; then
+    fail "the omarchy package is not installed"
+elif [[ "${OMARCHY_INSTALLED%-*}" == "${OMARCHY_EXPECTED}" ]]; then
+    pass "Omarchy ${OMARCHY_INSTALLED}, the release this setup was checked against"
+else
+    warn "Omarchy is ${OMARCHY_INSTALLED}; this setup was checked against ${OMARCHY_EXPECTED}. Review this report, then set expected_omarchy_version in vars.yml and run, on the Mac: ./deploy.sh verify"
+fi
+
+LUKS_COUNT="$(lsblk -no FSTYPE 2>/dev/null | grep -c crypto_LUKS || true)"
+if [[ "${DISK_ENCRYPTED}" == "false" ]]; then
+    if [[ "${LUKS_COUNT}" == "0" ]]; then
+        pass "the disk is not encrypted, as decided: the machine restarts with nobody at its keyboard"
+    else
+        warn "${LUKS_COUNT} encrypted volume(s) found, but vars.yml says the disk is not encrypted: a restart waits for a passphrase at the keyboard"
+    fi
+elif [[ "${LUKS_COUNT}" == "0" ]]; then
+    warn "no encrypted volume found, but vars.yml says the disk is encrypted"
+else
+    pass "the disk is encrypted: a restart waits for the passphrase at the keyboard"
+fi
+
+# ---------------------------------------------------------------------------
+section "OpenSSH"
+check "sshd.service is active" systemctl is-active --quiet sshd
+check "sshd configuration validates" sshd -t
+
+SSHD_EFFECTIVE="$(sshd -T -C user="${LOGIN_USER}",host=localhost,addr=127.0.0.1 2>/dev/null || true)"
+if [[ -n "${SSHD_EFFECTIVE}" ]]; then
+    SSHD_PORTS="$(awk 'tolower($1) == "port" { print $2 }' <<<"$SSHD_EFFECTIVE" | sort -n | paste -sd' ')"
+    if [[ "${SSHD_PORTS}" == "${SSH_PORT}" ]]; then
+        pass "sshd listens only on port ${SSH_PORT}"
+    elif [[ " ${SSHD_PORTS} " == *" ${SSH_PORT} "* ]]; then
+        warn "sshd also listens on another port (${SSHD_PORTS}); run the second core deployment"
+    else
+        fail "sshd does not listen on port ${SSH_PORT} (ports: ${SSHD_PORTS:-none})"
+    fi
+    sshd_is permitrootlogin no
+    sshd_is passwordauthentication no
+    sshd_is kbdinteractiveauthentication no
+    sshd_is authenticationmethods publickey
+    sshd_is allowusers "${LOGIN_USER}"
+    sshd_is x11forwarding no
+    sshd_is allowagentforwarding no
+    sshd_is allowtcpforwarding "${SSH_ALLOW_TCP_FORWARDING}"
+    if [[ "${SSH_ALLOW_TCP_FORWARDING}" != "no" ]]; then
+        sshd_is permitopen "${SSH_PERMIT_OPEN}"
+    fi
+else
+    fail "could not read the effective sshd configuration"
+fi
+
+LOGIN_HOME="$(getent passwd "${LOGIN_USER}" | cut -d: -f6)"
+AUTHORIZED_KEYS="${LOGIN_HOME}/.ssh/authorized_keys"
+if [[ -s "${AUTHORIZED_KEYS}" ]]; then
+    pass "${LOGIN_USER} has authorized keys; review the list:"
+    ssh-keygen -lf "${AUTHORIZED_KEYS}" 2>/dev/null | sed 's/^/         /'
+else
+    fail "${LOGIN_USER} has no authorized key"
+fi
+
+# ---------------------------------------------------------------------------
+section "Firewall"
+UFW_STATUS="$(ufw status verbose 2>/dev/null || true)"
+if grep -q '^Status: active' <<<"${UFW_STATUS}"; then
+    pass "UFW is active"
+else
+    fail "UFW is not active"
+fi
+if grep -q '^Default: deny (incoming)' <<<"${UFW_STATUS}"; then
+    pass "incoming traffic is denied by default"
+else
+    fail "the default policy for incoming traffic is not deny"
+fi
+
+SSH_RULE="$(awk -v port="${SSH_PORT}/tcp" '$1 == port && $2 == "LIMIT" && $3 == "IN"' <<<"${UFW_STATUS}")"
+if [[ -z "${SSH_RULE}" ]]; then
+    fail "no rate-limited rule for ${SSH_PORT}/tcp"
+elif grep -q 'Anywhere' <<<"${SSH_RULE}"; then
+    fail "${SSH_PORT}/tcp is open to any source, not only the LAN"
+else
+    pass "${SSH_PORT}/tcp is rate limited and restricted to: $(awk '{ print $4 }' <<<"${SSH_RULE}" | paste -sd' ')"
+fi
+
+if [[ "${SSH_PORT}" != "22" ]]; then
+    if grep -Eq '^22(/tcp)?[[:space:]]' <<<"${UFW_STATUS}"; then
+        warn "port 22 is still open in the firewall; run the second core deployment"
+    else
+        pass "port 22 is closed in the firewall"
+    fi
+fi
+if grep -q '^53317' <<<"${UFW_STATUS}"; then
+    warn "the LocalSend port 53317 is still open; run the second core deployment"
+else
+    pass "the LocalSend port is closed"
+fi
+if grep -q '172\.17\.0\.1' <<<"${UFW_STATUS}"; then
+    warn "UFW still lets the private ranges reach Docker's DNS on 172.17.0.1; run the core deployment"
+else
+    pass "no rule for Docker's DNS"
+fi
+
+# tailscaled's own listener on its tailnet address is left out: tailscaled
+# answers those connections itself, before the firewall sees them. The
+# Tailscale section checks what the tailnet policy lets through instead.
+TS_OWN_LISTENER=""
+if phase_on tailscale; then TS_OWN_LISTENER="%${TS_IFACE}:"; fi
+EXPOSED="$(ss -Hltnp 2>/dev/null | awk -v port="${SSH_PORT}" -v ts_own="${TS_OWN_LISTENER}" '
+    {
+        addr = $4
+        n = split(addr, parts, ":")
+        p = parts[n]
+        if (addr ~ /^127\./ || addr ~ /^\[::1\]/) next
+        if (p == port) next
+        if (ts_own != "" && index(addr, ts_own) && $0 ~ /users:\(\("tailscaled"/) next
+        print "         " addr
+    }')"
+if [[ -z "${EXPOSED}" ]]; then
+    pass "no TCP service other than sshd listens beyond loopback"
+else
+    warn "TCP services listening beyond loopback (the firewall still blocks them):"
+    printf '%s\n' "${EXPOSED}"
+fi
+
+# ---------------------------------------------------------------------------
+section "Accounts and privilege"
+if [[ "$(passwd -S root 2>/dev/null | awk '{ print $2 }')" == "L" ]]; then
+    pass "the root password is locked"
+else
+    fail "the root password is not locked"
+fi
+
+WHEEL_MEMBERS="$(getent group wheel | cut -d: -f4)"
+if [[ "${WHEEL_MEMBERS}" == "${LOGIN_USER}" ]]; then
+    pass "wheel contains only ${LOGIN_USER}"
+else
+    fail "wheel members are '${WHEEL_MEMBERS}', expected only ${LOGIN_USER}"
+fi
+
+DOCKER_MEMBERS="$(getent group docker | cut -d: -f4)"
+if [[ -z "${DOCKER_MEMBERS}" ]]; then
+    pass "the docker group has no members"
+else
+    fail "the docker group has members: ${DOCKER_MEMBERS}"
+fi
+
+NOPASSWD_FILES="$(find /etc/sudoers.d -maxdepth 1 -name '99-omarchy-*nopasswd*' 2>/dev/null)"
+if [[ -z "${NOPASSWD_FILES}" ]]; then
+    pass "Omarchy's passwordless sudo is off"
+else
+    fail "Omarchy's passwordless sudo is on: ${NOPASSWD_FILES}"
+fi
+if sudo -l -U "${LOGIN_USER}" 2>/dev/null | grep_all -E 'NOPASSWD:[[:space:]]*ALL'; then
+    fail "${LOGIN_USER} can run every command without a password"
+else
+    pass "${LOGIN_USER} has no blanket passwordless sudo rule"
+fi
+if [[ -e /etc/sudoers.d/omarchy-chromium-claude ]]; then
+    if sudo -l -U "${LOGIN_USER}" 2>/dev/null | grep_all '!/usr/bin/omarchy-install-chromium-claude'; then
+        pass "the Claude browser extension installer is refused through sudo"
+    else
+        warn "${LOGIN_USER} may install the Claude browser extension for every profile without a password; run the core deployment"
+    fi
+fi
+if id "${RESTRICTED_USER}" >/dev/null 2>&1; then
+    # Deny-only entries, such as Omarchy's "(ALL) !/usr/bin/asdcontrol" for
+    # every user, are listed by sudo -l but grant nothing.
+    AGENT_SUDO_GRANTS="$(sudo -l -U "${RESTRICTED_USER}" 2>/dev/null \
+        | sed -n '/may run the following commands/,$p' | sed '1d' \
+        | grep -Ev '^[[:space:]]*$|^[[:space:]]*[(][^)]*[)][[:space:]]*![/][^[:space:],]*([[:space:]]*,[[:space:]]*![/][^[:space:],]*)*[[:space:]]*$')"
+    if [[ -n "${AGENT_SUDO_GRANTS}" ]]; then
+        fail "${RESTRICTED_USER} has sudo rights: ${AGENT_SUDO_GRANTS//$'\n'/ | }"
+    else
+        pass "${RESTRICTED_USER} has no sudo rights"
+    fi
+fi
+
+for pam_file in su su-l; do
+    if grep -Eq '^auth[[:space:]]+required[[:space:]]+pam_wheel\.so' "/etc/pam.d/${pam_file}" 2>/dev/null; then
+        pass "${pam_file} is limited to wheel"
+    else
+        fail "${pam_file} is not limited to wheel"
+    fi
+done
+
+# SDDM until Omarchy 4.5, greetd from 4.6. Either may be configured, so both
+# are read whatever the enabled one is.
+LOGIN_MANAGERS="$(for dm in greetd sddm; do systemctl is-enabled --quiet "${dm}.service" 2>/dev/null && printf '%s ' "${dm}"; done)"
+if grep -rqs '^\[Autologin\]' /etc/sddm.conf /etc/sddm.conf.d 2>/dev/null \
+    || grep -qs '^\[initial_session\]' /etc/greetd/config.toml 2>/dev/null; then
+    fail "the login manager is set to log someone in automatically (enabled: ${LOGIN_MANAGERS:-none})"
+else
+    pass "no automatic login is configured (enabled: ${LOGIN_MANAGERS:-none})"
+fi
+
+UNEXPECTED_USERS="$(awk -F: -v a="${LOGIN_USER}" -v b="${RESTRICTED_USER}" \
+    '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ && $1 != a && $1 != b { print $1 }' /etc/passwd | paste -sd' ')"
+if [[ -z "${UNEXPECTED_USERS}" ]]; then
+    pass "no unexpected login accounts"
+else
+    warn "unexpected login accounts: ${UNEXPECTED_USERS}"
+fi
+
+for home in /home/*; do
+    [[ -d "${home}" ]] || continue
+    mode="$(stat -c '%a' "${home}")"
+    if [[ "${mode}" == "700" ]]; then
+        pass "${home} is private (700)"
+    else
+        fail "${home} has mode ${mode}, expected 700"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+section "Services"
+for unit in "${MASKED_UNITS[@]}"; do
+    load_state="$(systemctl show -p LoadState --value "${unit}" 2>/dev/null)"
+    if [[ "${load_state}" == "not-found" ]]; then
+        pass "${unit} is not installed"
+    elif [[ "${load_state}" == "masked" ]] && ! systemctl is-active --quiet "${unit}"; then
+        pass "${unit} is masked and inactive"
+    else
+        fail "${unit} is not masked, or still running"
+    fi
+done
+
+if systemd-analyze cat-config systemd/sleep.conf 2>/dev/null | grep_all -x 'AllowSuspend=no'; then
+    pass "suspend is disabled"
+else
+    fail "suspend is not disabled"
+fi
+
+# ---------------------------------------------------------------------------
+section "Kernel settings"
+for entry in "${SYSCTL_EXPECTED[@]}"; do
+    key="${entry%%=*}"
+    want="${entry##*=}"
+    got="$(sysctl -n "${key}" 2>/dev/null || echo unreadable)"
+    if [[ "${got}" == "${want}" ]]; then
+        pass "${key} = ${want}"
+    else
+        fail "${key} is ${got}, expected ${want}"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+section "Updates"
+check "the weekly update report timer is active" systemctl is-active --quiet ser5-update-report.timer
+LATEST_REPORT=/var/lib/private/ser5-update-report/latest.txt
+if [[ -s "${LATEST_REPORT}" ]]; then
+    PENDING="$(grep -Eo '^[0-9]+ package\(s\) can be updated' "${LATEST_REPORT}" || echo 'no pending updates')"
+    pass "last update report: $(head -1 "${LATEST_REPORT}"); ${PENDING}"
+else
+    warn "no update report yet; run: sudo systemctl start ser5-update-report"
+fi
+
+# ---------------------------------------------------------------------------
+section "Network"
+DEFAULT_DEV="$(ip -4 -o route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+GATEWAY="$(ip -4 -o route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')"
+if [[ -z "${DEFAULT_DEV}" ]]; then
+    fail "no default route"
+elif [[ -d "/sys/class/net/${DEFAULT_DEV}/wireless" ]]; then
+    warn "the machine is on Wi-Fi (${DEFAULT_DEV}); an always-on host is steadier on a cable"
+else
+    pass "the default route uses a wired interface (${DEFAULT_DEV})"
+fi
+
+# ---------------------------------------------------------------------------
+if phase_on agent; then
+    section "Agent account"
+    AGENT_ENTRY="$(getent passwd "${RESTRICTED_USER}" || true)"
+    if [[ -z "${AGENT_ENTRY}" ]]; then
+        fail "${RESTRICTED_USER} does not exist"
+    else
+        if [[ "$(cut -d: -f3 <<<"${AGENT_ENTRY}")" == "${RESTRICTED_UID}" ]]; then
+            pass "${RESTRICTED_USER} has UID ${RESTRICTED_UID}"
+        else
+            fail "${RESTRICTED_USER} has UID $(cut -d: -f3 <<<"${AGENT_ENTRY}"), expected ${RESTRICTED_UID}; firewall and systemd rules refer to ${RESTRICTED_UID}"
+        fi
+        AGENT_GROUPS="$(id -Gn "${RESTRICTED_USER}" 2>/dev/null)"
+        if [[ "${AGENT_GROUPS}" == "${RESTRICTED_USER}" ]]; then
+            pass "${RESTRICTED_USER} is in no group but its own"
+        else
+            fail "${RESTRICTED_USER} is in groups: ${AGENT_GROUPS}"
+        fi
+        if [[ "$(passwd -S "${RESTRICTED_USER}" 2>/dev/null | awk '{ print $2 }')" == "L" ]]; then
+            pass "${RESTRICTED_USER} has no usable password"
+        else
+            fail "${RESTRICTED_USER} has a usable password"
+        fi
+    fi
+    check "${RESTRICTED_USER}'s services start without a login (lingering)" test -e "/var/lib/systemd/linger/${RESTRICTED_USER}"
+    check "the polkit rule refusing ${RESTRICTED_USER} is in place" grep -q "subject.user == \"${RESTRICTED_USER}\"" /etc/polkit-1/rules.d/00-ser5-agent-deny.rules
+
+    section "Agent limits and sandbox"
+    AGENT_SLICE="user-${RESTRICTED_UID}.slice"
+    AGENT_MANAGER="user@${RESTRICTED_UID}.service"
+    SLICE_DENY="$(systemctl show "${AGENT_SLICE}" -p IPAddressDeny --value 2>/dev/null)"
+    for cidr in "${AGENT_BLOCKED[@]}"; do
+        if [[ " ${SLICE_DENY} " == *" ${cidr} "* ]]; then
+            pass "${AGENT_SLICE} denies ${cidr}"
+        else
+            fail "${AGENT_SLICE} does not deny ${cidr}"
+        fi
+    done
+    for property in MemoryMax TasksMax CPUQuotaPerSecUSec; do
+        value="$(systemctl show "${AGENT_SLICE}" -p "${property}" --value 2>/dev/null)"
+        if [[ -n "${value}" && "${value}" != "infinity" ]]; then
+            pass "${AGENT_SLICE} ${property} is ${value}"
+        else
+            fail "${AGENT_SLICE} has no ${property} limit"
+        fi
+    done
+
+    check "${AGENT_MANAGER} is active" systemctl is-active --quiet "${AGENT_MANAGER}"
+    for entry in "${SANDBOX_EXPECTED[@]}"; do
+        key="${entry%%=*}"
+        want="${entry#*=}"
+        got="$(systemctl show "${AGENT_MANAGER}" -p "${key}" --value 2>/dev/null)"
+        if [[ "${got}" == "${want}" ]]; then
+            pass "${AGENT_MANAGER} ${key} is ${want}"
+        else
+            fail "${AGENT_MANAGER} ${key} is '${got}', expected '${want}'"
+        fi
+    done
+    for key in "${SANDBOX_STANDARD[@]}"; do
+        if [[ " ${SANDBOX_EXPECTED[*]} " != *" ${key}="* ]]; then
+            warn "${key} was removed from agent_sandbox in vars.yml; that control is relaxed"
+        fi
+    done
+    MANAGER_HIDDEN="$(systemctl show "${AGENT_MANAGER}" -p InaccessiblePaths --value 2>/dev/null)"
+    for path in "${LOGIN_HOME}" "${AGENT_HIDDEN[@]}"; do
+        if [[ " ${MANAGER_HIDDEN} " == *"${path} "* ]]; then
+            pass "${path} is hidden from ${RESTRICTED_USER}"
+        else
+            fail "${path} is not hidden from ${RESTRICTED_USER}"
+        fi
+    done
+
+    section "Agent behaviour, tested as ${RESTRICTED_USER}"
+    if [[ ! -S "/run/user/${RESTRICTED_UID}/bus" || ! -x /usr/local/sbin/ser5-agent-run ]]; then
+        fail "cannot run commands as ${RESTRICTED_USER}: its manager or ser5-agent-run is missing"
+    else
+        AGENT_CAN_RUN=1
+        if phase_on monitor; then
+            /usr/local/sbin/ser5-agent-monitor mark "sanity-begin ${RUN_ID}" 2>/dev/null || true
+        fi
+
+        if [[ "$(as_agent id -un 2>/dev/null)" == "${RESTRICTED_USER}" ]]; then
+            pass "commands run as ${RESTRICTED_USER} inside its manager"
+        else
+            fail "ser5-agent-run does not run commands as ${RESTRICTED_USER}"
+        fi
+        if as_agent grep -qx 'NoNewPrivs:[[:space:]]*1' /proc/self/status 2>/dev/null; then
+            pass "its processes cannot gain privileges (NoNewPrivs)"
+        else
+            fail "its processes can gain privileges (NoNewPrivs is off)"
+        fi
+
+        agent_refused "sudo is refused" sudo -n true "ser5-probe-${RUN_ID}"
+        agent_refused "pkexec is refused" pkexec true
+        agent_refused "su to ${LOGIN_USER} is refused" su "${LOGIN_USER}" -c true
+        agent_refused "${LOGIN_HOME} cannot be read" cat "${LOGIN_HOME}/.ser5-probe-${RUN_ID}"
+        agent_refused "${LOGIN_HOME} cannot be listed" ls "${LOGIN_HOME}"
+        agent_refused "/etc/shadow cannot be read" cat /etc/shadow
+
+        OTHER_PROCESSES="$(as_agent ps -eo user= 2>/dev/null | sort -u | grep -vx "${RESTRICTED_USER}" | paste -sd' ')"
+        if [[ -z "${OTHER_PROCESSES}" ]]; then
+            pass "it sees no process of another user"
+        else
+            fail "it sees processes of: ${OTHER_PROCESSES}"
+        fi
+
+        CAN_REBOOT="$(as_agent busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanReboot 2>/dev/null || true)"
+        if [[ -z "${CAN_REBOOT}" ]]; then
+            warn "could not ask the login manager whether ${RESTRICTED_USER} may reboot"
+        elif [[ "${CAN_REBOOT}" == *'"yes"'* ]]; then
+            fail "${RESTRICTED_USER} may reboot the machine"
+        else
+            pass "${RESTRICTED_USER} may not reboot the machine (${CAN_REBOOT})"
+        fi
+
+        if [[ -z "${GATEWAY}" ]]; then
+            warn "no gateway found; cannot test that the LAN is out of reach"
+        elif ! ping -c 1 -W 2 "${GATEWAY}" >/dev/null 2>&1; then
+            warn "the gateway ${GATEWAY} does not answer ping even for root; cannot test that the LAN is out of reach"
+        else
+            agent_refused "the LAN gateway ${GATEWAY} is out of reach" ping -c 1 -W 2 "${GATEWAY}"
+            # A second attempt with a port number unique to this run, for the
+            # monitoring section below.
+            as_agent timeout 3 bash -c "</dev/tcp/${GATEWAY}/${PROBE_PORT}" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ -f /etc/mise/conf.d/omarchy-tools.toml ]]; then
+        AGENT_HOME="$(getent passwd "${RESTRICTED_USER}" | cut -d: -f6)"
+        for home in "${AGENT_HOME}" "${LOGIN_HOME}"; do
+            if grep -q '^disable_tools' "${home}/.config/mise/conf.d/ser5-policy.toml" 2>/dev/null; then
+                pass "the tool policy is in place in ${home}"
+            else
+                fail "the tool policy is missing in ${home}"
+            fi
+        done
+        INSTALLED_TOOLS="$(find "${AGENT_HOME}/.local/share/mise/installs" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null)"
+        if [[ -n "${INSTALLED_TOOLS}" ]]; then
+            warn "${RESTRICTED_USER} has tools installed through mise: ${INSTALLED_TOOLS}"
+        fi
+    fi
+
+    # From Omarchy 4.6 the agent CLIs are pacman packages: installed for the
+    # whole machine, so ${RESTRICTED_USER} can run them too.
+    AGENT_CLI_PACKAGES=({% for package in agent_cli_packages %}{{ package }} {% endfor %})
+    INSTALLED_CLIS="$(pacman -Qq "${AGENT_CLI_PACKAGES[@]}" 2>/dev/null | paste -sd' ')"
+    if [[ -n "${INSTALLED_CLIS}" ]]; then
+        warn "agent CLIs installed for every user, ${RESTRICTED_USER} included: ${INSTALLED_CLIS}"
+    else
+        pass "no agent CLI from Omarchy's list is installed"
+    fi
+    CLAUDE_EXTENSION_FILES="$(ls /usr/share/{chromium,google-chrome,microsoft-edge}/extensions/fcoeoabgfenejglbffodgkkbkcdhcgfn.json 2>/dev/null | paste -sd' ')"
+    if [[ -n "${CLAUDE_EXTENSION_FILES}" ]]; then
+        warn "the Claude browser extension is installed for every browser profile, ${RESTRICTED_USER}'s included: ${CLAUDE_EXTENSION_FILES}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+if phase_on display; then
+    section "Agent display"
+    if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        if as_agent systemctl --user is-active --quiet ser5-agent-display.service; then
+            pass "the virtual display is running"
+        else
+            fail "the virtual display is not running"
+        fi
+        DISPLAY_ADDRESS="$(as_agent systemctl --user show-environment 2>/dev/null | grep -E '^(WAYLAND_DISPLAY|DISPLAY)=' | paste -sd' ')"
+        if [[ -n "${DISPLAY_ADDRESS}" ]]; then
+            pass "its address is published to the agent's units (${DISPLAY_ADDRESS})"
+        else
+            fail "its address is not published to the agent's units"
+        fi
+    else
+        fail "cannot test the display: commands cannot be run as ${RESTRICTED_USER}"
+    fi
+    if loginctl list-sessions --no-legend 2>/dev/null | awk -v user="${RESTRICTED_USER}" '$3 == user && $4 != "" && $4 != "-" { found = 1 } END { exit !found }'; then
+        fail "${RESTRICTED_USER} has a session on a seat; the display must not be a login"
+    else
+        pass "${RESTRICTED_USER} has no session on the screen"
+    fi
+    AGENT_HOME_DIR="$(getent passwd "${RESTRICTED_USER}" | cut -d: -f6)"
+    if grep -qx -- '--password-store=basic' "${AGENT_HOME_DIR}/.config/chromium-flags.conf" 2>/dev/null; then
+        pass "${RESTRICTED_USER}'s Chromium keeps its passwords out of the GNOME keyring"
+    else
+        warn "${RESTRICTED_USER}'s Chromium may ask for a GNOME keyring nobody can unlock; run ./deploy.sh agent"
+    fi
+    VNC_EXPOSED="$(ss -Hltn 2>/dev/null | awk -v port=":${VNC_PORT}" '$4 ~ port "$" && $4 !~ /^127\./ && $4 !~ /^\[::1\]/ { print $4 }' | paste -sd' ')"
+    if [[ -z "${VNC_EXPOSED}" ]]; then
+        pass "no display viewer listens beyond loopback"
+    else
+        fail "a display viewer listens beyond loopback: ${VNC_EXPOSED}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+if phase_on vpn; then
+    section "Mullvad"
+    check "mullvad-daemon is active" systemctl is-active --quiet mullvad-daemon.service
+    check "mullvad-daemon starts at boot" systemctl is-enabled --quiet mullvad-daemon.service
+    MULLVAD_STATUS="$(mullvad status 2>/dev/null | head -1)"
+    case "${MULLVAD_STATUS}" in
+        Connected*) pass "the tunnel is up: ${MULLVAD_STATUS}" ;;
+        Connecting*) warn "the tunnel is still connecting" ;;
+        *) fail "the tunnel is not up: ${MULLVAD_STATUS:-no answer from the daemon}" ;;
+    esac
+    mullvad_setting() {
+        local label="$1" pattern="$2"
+        shift 2
+        local got
+        got="$(mullvad "$@" get 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+        if grep -Eq "${pattern}" <<<"${got}"; then pass "${label}"; else fail "${label}: reported '${got}'"; fi
+    }
+    mullvad_setting "lockdown is on" '\bon\b' lockdown-mode
+    mullvad_setting "the tunnel connects at boot" '\bon\b' auto-connect
+    mullvad_setting "the local network is allowed, for LAN SSH" 'allow' lan
+
+    if systemctl show mullvad-daemon.service -p Environment --value 2>/dev/null | grep_all "MULLVAD_MANAGEMENT_SOCKET_GROUP=${MULLVAD_GROUP}"; then
+        pass "Mullvad's control socket is restricted to ${MULLVAD_GROUP}"
+    else
+        fail "Mullvad's control socket is not restricted to ${MULLVAD_GROUP}"
+    fi
+    if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        agent_refused "${RESTRICTED_USER} cannot control Mullvad" mullvad status
+    fi
+    if [[ -e /usr/bin/mullvad-exclude ]]; then
+        EXCLUDE_MODE="$(stat -c '%a %G' /usr/bin/mullvad-exclude)"
+        if [[ "${EXCLUDE_MODE}" == "4750 ${MULLVAD_GROUP}" ]]; then
+            pass "mullvad-exclude is restricted to ${MULLVAD_GROUP}"
+        else
+            fail "mullvad-exclude is '${EXCLUDE_MODE}', expected '4750 ${MULLVAD_GROUP}'"
+        fi
+    fi
+
+    section "Firewall table of this repository"
+    check "the table inet ser5 is loaded" nft list table inet ser5
+    check "it is loaded at boot (ser5-firewall.service)" systemctl is-enabled --quiet ser5-firewall.service
+    if systemctl is-enabled --quiet nftables.service 2>/dev/null; then
+        fail "nftables.service is enabled; stopping it would flush every table"
+    else
+        pass "nftables.service is not enabled"
+    fi
+    AGENT_CHAIN="$(nft list chain inet ser5 agent_out 2>/dev/null || true)"
+    if grep -q "oifname != \"${MULLVAD_IFACE}\" jump agent_refuse" <<<"${AGENT_CHAIN}"; then
+        pass "${RESTRICTED_USER} may leave only on loopback or ${MULLVAD_IFACE}"
+    else
+        fail "the rule keeping ${RESTRICTED_USER} inside the tunnel is missing"
+    fi
+    if nft list chain inet ser5 output 2>/dev/null | grep_all -E "skuid (${RESTRICTED_UID}|\"?${RESTRICTED_USER}\"?) jump agent_out"; then
+        pass "that rule applies to UID ${RESTRICTED_UID}"
+    else
+        fail "no rule sends UID ${RESTRICTED_UID} to the agent chain"
+    fi
+    if nft list table inet mullvad 2>/dev/null | grep_all -E "ct mark ${CT_MARK} accept"; then
+        pass "Mullvad's firewall accepts the split-tunnel mark ${CT_MARK}"
+    else
+        fail "Mullvad's firewall does not accept the mark ${CT_MARK}; tailnet access through lockdown depends on it"
+    fi
+
+    if [[ "${DISABLE_IPV6}" == "1" ]]; then
+        for key in net.ipv6.conf.all.disable_ipv6 net.ipv6.conf.default.disable_ipv6; do
+            if [[ "$(sysctl -n "${key}" 2>/dev/null)" == "1" ]]; then pass "${key} = 1"; else fail "${key} is not 1"; fi
+        done
+        # The two settings above do not prove it: NetworkManager turns IPv6
+        # back on for an interface whose profile does not say "disabled".
+        IPV6_LEFT="$(ip -6 -o addr show 2>/dev/null | awk '$2 != "lo" { print $2 " " $4 }' | paste -sd' ')"
+        if [[ -z "${IPV6_LEFT}" ]]; then
+            pass "no interface but loopback has an IPv6 address"
+        else
+            fail "IPv6 is on outside loopback (${IPV6_LEFT}); run ./deploy.sh vpn on the Mac"
+        fi
+    fi
+
+    section "Where traffic leaves from"
+    EXIT_ROOT="$(curl --silent --max-time 15 "${VPN_CHECK_URL}" 2>/dev/null || true)"
+    if [[ "${EXIT_ROOT}" == *"${VPN_CHECK_EXPECT}"* ]]; then
+        pass "the machine: ${EXIT_ROOT}"
+    else
+        fail "the machine does not leave through Mullvad: ${EXIT_ROOT:-no answer}"
+    fi
+    if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        EXIT_AGENT="$(as_agent curl --silent --max-time 15 "${VPN_CHECK_URL}" 2>/dev/null || true)"
+        if [[ "${EXIT_AGENT}" == *"${VPN_CHECK_EXPECT}"* ]]; then
+            pass "${RESTRICTED_USER}: ${EXIT_AGENT}"
+        else
+            fail "${RESTRICTED_USER} does not leave through Mullvad: ${EXIT_AGENT:-no answer}"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+if phase_on tailscale; then
+    section "Tailscale"
+    check "tailscaled is active" systemctl is-active --quiet tailscaled.service
+    check "tailscaled starts at boot" systemctl is-enabled --quiet tailscaled.service
+    if systemctl cat tailscaled.service 2>/dev/null | grep_all mullvad-exclude; then
+        fail "tailscaled is wrapped in mullvad-exclude; this design does not use it"
+    else
+        pass "tailscaled runs as shipped, without mullvad-exclude"
+    fi
+
+    TS_FACTS="$( (tailscale status --json 2>/dev/null; echo; tailscale debug prefs 2>/dev/null) | python3 -c '
+import json, sys
+decoder = json.JSONDecoder()
+text = sys.stdin.read().strip()
+try:
+    status, end = decoder.raw_decode(text)
+    prefs, _ = decoder.raw_decode(text[end:].strip())
+except ValueError:
+    sys.exit(1)
+me = status.get("Self") or {}
+print("backend=" + str(status.get("BackendState")))
+print("online=" + str(bool(me.get("Online"))).lower())
+print("tags=" + ",".join(me.get("Tags") or []))
+print("name=" + str(me.get("HostName", "")))
+print("dns=" + str(bool(prefs.get("CorpDNS"))).lower())
+print("routes=" + str(bool(prefs.get("RouteAll"))).lower())
+print("ssh=" + str(bool(prefs.get("RunSSH"))).lower())
+print("operator=" + str(prefs.get("OperatorUser", "")))
+' 2>/dev/null || true)"
+    ts_fact() { sed -n "s/^$1=//p" <<<"${TS_FACTS}"; }
+    if [[ -z "${TS_FACTS}" ]]; then
+        fail "could not read Tailscale's state"
+    else
+        if [[ "$(ts_fact backend)" == "Running" && "$(ts_fact online)" == "true" ]]; then
+            pass "the node is connected to the tailnet"
+        else
+            fail "the node is not connected (state $(ts_fact backend), online $(ts_fact online))"
+        fi
+        if [[ ",$(ts_fact tags)," == *",${TS_TAG},"* ]]; then
+            pass "the node is tagged ${TS_TAG}, so its key does not expire"
+        else
+            fail "the node is not tagged ${TS_TAG} (tags: $(ts_fact tags)); its key will expire"
+        fi
+        if [[ "$(ts_fact name)" == "${TS_HOSTNAME}" ]]; then
+            pass "its tailnet name is ${TS_HOSTNAME}"
+        else
+            warn "its tailnet name is '$(ts_fact name)', expected ${TS_HOSTNAME}"
+        fi
+        if [[ "$(ts_fact dns)" == "false" ]]; then pass "Tailscale does not manage DNS"; else fail "Tailscale manages DNS (accept-dns is on)"; fi
+        if [[ "$(ts_fact routes)" == "false" ]]; then pass "Tailscale accepts no routes"; else fail "Tailscale accepts routes from the tailnet"; fi
+        if [[ "$(ts_fact ssh)" == "false" ]]; then pass "Tailscale SSH is off"; else fail "Tailscale SSH is on"; fi
+        if [[ -z "$(ts_fact operator)" ]]; then pass "no Tailscale operator is set"; else fail "Tailscale operator is '$(ts_fact operator)'"; fi
+    fi
+
+    if ip rule 2>/dev/null | grep_all 'fwmark 0x80000/0xff0000'; then
+        pass "tailscaled uses the packet mark the firewall matches"
+    else
+        fail "no routing rule shows Tailscale's packet mark 0x80000/0xff0000"
+    fi
+    GUARD_CHAIN="$(nft list chain inet ser5 tailnet_in 2>/dev/null || true)"
+    if grep -q "tcp dport ${SSH_PORT} accept" <<<"${GUARD_CHAIN}" && grep -Eq 'counter packets [0-9]+ bytes [0-9]+ drop' <<<"${GUARD_CHAIN}"; then
+        pass "on the tailnet only SSH and ping are accepted; dropped so far: $(grep -Eo 'counter packets [0-9]+' <<<"${GUARD_CHAIN}" | tail -1 | awk '{ print $3 }') packets"
+    else
+        fail "the guard chain for the tailnet interface is missing or changed"
+    fi
+    if grep -Eq "^${SSH_PORT}/tcp on ${TS_IFACE}[[:space:]]+ALLOW IN" <<<"${UFW_STATUS}"; then
+        pass "UFW accepts ${SSH_PORT}/tcp on ${TS_IFACE}"
+    else
+        fail "UFW has no rule for ${SSH_PORT}/tcp on ${TS_IFACE}"
+    fi
+    if grep -Eq "^Anywhere on ${TS_IFACE}[[:space:]]+ALLOW IN" <<<"${UFW_STATUS}"; then
+        fail "UFW accepts everything on ${TS_IFACE}"
+    fi
+    # The guard chain is not the whole limit. tailscaled answers its peer API
+    # port itself, before the firewall, for any peer the tailnet policy lets
+    # reach this machine (a greeting page; the rest is refused). Which peers
+    # those are, and which ports they reach, is decided by that policy, read
+    # below as tailscaled received it.
+    TS_POLICY="$(tailscale debug netmap 2>/dev/null | python3 -c '
+import json, sys
+port = int(sys.argv[1])
+try:
+    rules = json.load(sys.stdin).get("PacketFilter") or []
+except ValueError:
+    sys.exit(1)
+names = {6: "tcp", 17: "udp", 1: "icmp", 58: "icmpv6"}
+wider = set()
+found = False
+for rule in rules:
+    protos = rule.get("IPProto") or []
+    for dst in rule.get("Dsts") or []:
+        ports = dst.get("Ports") or {}
+        first, last = ports.get("First"), ports.get("Last")
+        if first == port and last == port:
+            found = True
+            continue
+        proto = "+".join(names.get(p, str(p)) for p in protos) or "any protocol"
+        if (first, last) == (0, 65535):
+            span = "every port"
+        elif first == last:
+            span = "port %s" % first
+        else:
+            span = "ports %s-%s" % (first, last)
+        wider.add("%s on %s" % (proto, span))
+if wider:
+    print("; ".join(sorted(wider)))
+elif found:
+    print("ok")
+else:
+    print("none")
+' "${SSH_PORT}" 2>/dev/null || true)"
+    case "${TS_POLICY}" in
+        "") warn "could not read what the tailnet policy lets peers send to this machine" ;;
+        ok) pass "the tailnet policy lets peers reach port ${SSH_PORT} here and nothing else" ;;
+        none) warn "the tailnet policy lets no peer reach port ${SSH_PORT} here; SSH over the tailnet cannot work" ;;
+        *) fail "the tailnet policy lets peers reach more than port ${SSH_PORT} here (${TS_POLICY}); tighten Access controls in the Tailscale admin console" ;;
+    esac
+    if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        agent_refused "${RESTRICTED_USER} cannot reach the tailnet" ping -c 1 -W 2 100.100.100.100
+    fi
+
+    section "Remote access watchdog"
+    check "the watchdog timer is active" systemctl is-active --quiet ser5-net-watchdog.timer
+    WATCHDOG_LOG=/var/log/ser5/net-watchdog.log
+    WATCHDOG_ACTIONS="$(grep -c ' ACTION ' "${WATCHDOG_LOG}" 2>/dev/null || true)"
+    if [[ "${WATCHDOG_ACTIONS:-0}" -eq 0 ]]; then
+        pass "the watchdog has not had to repair anything"
+    else
+        warn "the watchdog repaired something ${WATCHDOG_ACTIONS} time(s); last: $(grep ' ACTION ' "${WATCHDOG_LOG}" | tail -1)"
+    fi
+    WATCHDOG_ERRORS="$(grep -c ' ERROR ' "${WATCHDOG_LOG}" 2>/dev/null || true)"
+    if [[ "${WATCHDOG_ERRORS:-0}" -gt 0 ]]; then
+        warn "the watchdog logged ${WATCHDOG_ERRORS} error(s); last: $(grep ' ERROR ' "${WATCHDOG_LOG}" | tail -1)"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+if phase_on monitor; then
+    section "Agent monitoring"
+    NOTIFY_LOG=/var/log/ser5/agent-notify.log
+    check "auditd is active" systemctl is-active --quiet auditd.service
+    AUDIT_RULES="$(auditctl -l 2>/dev/null || true)"
+    for key in ser5_agent_exec ser5_agent_denied; do
+        if grep -q "${key}" <<<"${AUDIT_RULES}"; then pass "audit rule ${key} is loaded"; else fail "audit rule ${key} is not loaded"; fi
+    done
+    check "the monitor is active" systemctl is-active --quiet ser5-agent-monitor.service
+    check "the monitor starts at boot" systemctl is-enabled --quiet ser5-agent-monitor.service
+    LOG_DIR_MODE="$(stat -c '%a %U:%G' /var/log/ser5 2>/dev/null)"
+    if [[ "${LOG_DIR_MODE}" == "750 root:wheel" ]]; then
+        pass "/var/log/ser5 is readable by the admin group only"
+    else
+        fail "/var/log/ser5 is '${LOG_DIR_MODE}', expected '750 root:wheel'"
+    fi
+
+    auditd_value() { awk -F= -v key="$1" '{ k = $1; gsub(/[[:space:]]/, "", k) } k == key { v = $2; gsub(/[[:space:]]/, "", v); print v; exit }' /etc/audit/auditd.conf 2>/dev/null; }
+    if [[ "$(auditd_value max_log_file)" == "${AUDIT_MAX_MB}" && "$(auditd_value num_logs)" == "${AUDIT_NUM_LOGS}" && "$(auditd_value max_log_file_action | tr '[:lower:]' '[:upper:]')" == "ROTATE" ]]; then
+        pass "the audit log is capped at ${AUDIT_NUM_LOGS} files of ${AUDIT_MAX_MB} MB (now $(du -sm /var/log/audit 2>/dev/null | cut -f1) MB)"
+    else
+        fail "the audit log cap differs from vars.yml"
+    fi
+    if systemd-analyze cat-config systemd/journald.conf 2>/dev/null | grep_all -x "SystemMaxUse=${JOURNAL_MAX}"; then
+        pass "the journal is capped at ${JOURNAL_MAX} ($(journalctl --disk-usage 2>/dev/null | grep -Eo '[0-9.]+[KMGT]' | head -1) used)"
+    else
+        fail "the journal is not capped at ${JOURNAL_MAX}"
+    fi
+    NOTIFY_LIMIT_MB=$(((NOTIFY_KEEP + 1) * NOTIFY_MAX_MB + 4))
+    NOTIFY_USED_MB="$(du -sm /var/log/ser5 2>/dev/null | cut -f1)"
+    if [[ "${NOTIFY_USED_MB:-0}" -le "${NOTIFY_LIMIT_MB}" ]]; then
+        pass "/var/log/ser5 uses ${NOTIFY_USED_MB:-0} MB, under its ${NOTIFY_LIMIT_MB} MB bound"
+    else
+        fail "/var/log/ser5 uses ${NOTIFY_USED_MB} MB, over its ${NOTIFY_LIMIT_MB} MB bound"
+    fi
+
+    # The forbidden things tried above, as the agent, must each have produced
+    # a notification. This tests the whole chain every day.
+    if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        expected=(" WARN privilege sudo -n true ser5-probe-${RUN_ID}" " WARN access-denied ${LOGIN_HOME}/.ser5-probe-${RUN_ID}")
+        if [[ -n "${GATEWAY}" ]]; then
+            expected+=(" WARN net-refused dst=${GATEWAY} proto=TCP dpt=${PROBE_PORT} ")
+        fi
+        since_marker() { awk -v marker="sanity-begin ${RUN_ID}" 'found { print } index($0, marker) { found = 1 }' "${NOTIFY_LOG}" 2>/dev/null; }
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            recorded="$(since_marker)"
+            missing=0
+            for line in "${expected[@]}"; do
+                grep -qF -- "${line}" <<<"${recorded}" || missing=1
+            done
+            [[ "${missing}" -eq 0 ]] && break
+            sleep 2
+        done
+        for line in "${expected[@]}"; do
+            if grep -qF -- "${line}" <<<"${recorded}"; then
+                pass "notified:${line}"
+            else
+                fail "no notification for:${line}"
+            fi
+        done
+        /usr/local/sbin/ser5-agent-monitor mark "sanity-end ${RUN_ID}" 2>/dev/null || true
+    else
+        fail "cannot test notifications: commands cannot be run as ${RESTRICTED_USER}"
+    fi
+
+    REAL_NOTIFICATIONS="$(awk '
+        / INFO probe sanity-begin / { inside = 1; next }
+        / INFO probe sanity-end / { inside = 0; next }
+        !inside && ($2 == "WARN" || $2 == "ERROR")' "${NOTIFY_LOG}" 2>/dev/null | tail -5)"
+    if [[ -n "${REAL_NOTIFICATIONS}" ]]; then
+        printf '         Latest notifications outside sanity runs (sudo ser5-agent-report for all):\n'
+        sed 's/^/         /' <<<"${REAL_NOTIFICATIONS}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+section "Schedule"
+if systemctl is-enabled --quiet ser5-sanity-check.timer 2>/dev/null; then
+    pass "this check runs daily and after package updates"
+    if [[ -f /etc/pacman.d/hooks/zz-ser5-sanity.hook ]]; then
+        pass "the pacman hook that schedules it after updates is in place"
+    else
+        fail "the pacman hook that schedules it after updates is missing"
+    fi
+else
+    warn "this check is not scheduled yet; run ./deploy.sh verify on the Mac"
+fi
+
+# ---------------------------------------------------------------------------
+section "Listening sockets, for review"
+ss -Hltnup 2>/dev/null | awk '{ printf "  %-5s %-28s %s\n", $1, $5, $7 }' || warn "could not list listening sockets"
+
+section "Checks only you can make"
+cat <<EOF
+- The router forwards no port to this machine.
+- The SSH host key fingerprint your Mac trusts matches the one shown on the machine's own screen.
+- You can still log in at the machine's login screen as ${LOGIN_USER}.
+- The firmware asks for its administrator password before any setting changes, and does not start from USB.
+- The tailnet policy grants this machine nothing: from here, your other devices on the tailnet do not answer a ping.
+- From a device on the tailnet, a port other than ${SSH_PORT} on this machine does not answer.
+EOF
+
+printf '\nSummary: %s passed, %s warnings, %s failures\n' "${PASS_COUNT}" "${WARN_COUNT}" "${FAIL_COUNT}"
+
+if [[ "${FAIL_COUNT}" -gt 0 ]]; then
+    if [[ "${NOTIFY_ON_FAILURE}" -eq 1 ]] && phase_on monitor; then
+        /usr/local/sbin/ser5-agent-monitor note ERROR sanity "${FAIL_COUNT} check(s) failed; run sudo ser5-sanity-check" 2>/dev/null || true
+    fi
+    exit 1
+fi

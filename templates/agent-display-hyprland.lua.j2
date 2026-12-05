@@ -1,0 +1,36 @@
+-- Managed by omarchy-agent-ser5 (playbooks/25-agent-display.yml).
+--
+-- Hyprland for the agent's virtual display: one screen that exists only in
+-- memory, no animations, no decoration effects. It is started by
+-- ser5-agent-display.service with HYPRLAND_HEADLESS_ONLY=1, never from the
+-- login screen, and loads none of Omarchy's desktop configuration.
+
+hl.monitor({ output = "", mode = "{{ agent_display_resolution }}@60", position = "0x0", scale = 1 })
+
+hl.config({
+  misc = {
+    disable_hyprland_logo = true,
+    disable_splash_rendering = true,
+    background_color = "rgb(202020)",
+    force_default_wallpaper = 0,
+  },
+
+  animations = {
+    enabled = false,
+  },
+
+  decoration = {
+    blur = {
+      enabled = false,
+    },
+
+    shadow = {
+      enabled = false,
+    },
+  },
+
+  ecosystem = {
+    no_update_news = true,
+    no_donation_nag = true,
+  },
+})

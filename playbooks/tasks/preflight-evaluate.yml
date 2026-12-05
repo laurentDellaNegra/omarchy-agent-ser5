@@ -1,0 +1,132 @@
+---
+# Turns the registered probe results (pf_raw) into checks and a local report.
+# Kept apart from the probes so the logic can be exercised with fixture output.
+
+- name: Index probe results by id
+  ansible.builtin.set_fact:
+    pf: "{{ dict(pf_raw.results | map(attribute='item.id') | zip(pf_raw.results)) }}"
+
+- name: Derive values used by several checks
+  ansible.builtin.set_fact:
+    pf_omarchy_version: >-
+      {{ (pf.omarchy_pkg.stdout | regex_search('^omarchy (\d+\.\d+\.\d+)', '\1') | default(['none'], true)) | first }}
+    pf_luks_count: "{{ pf.luks.stdout | trim | default('0', true) }}"
+    pf_login_groups: "{{ pf.login_groups.stdout.split() }}"
+    pf_restricted: "{{ pf.restricted_user.stdout | trim }}"
+    pf_uid_owner: "{{ pf.restricted_uid.stdout | trim }}"
+    pf_report_path: >-
+      {{ pf_report_dir }}/preflight-{{ inventory_hostname }}-{{ now(utc=true, fmt='%Y%m%d-%H%M%S') }}.md
+
+# level "fail" stops the deployment; "warn" is reported and left to judgement.
+- name: Evaluate checks
+  ansible.builtin.set_fact:
+    pf_checks:
+      - name: Arch-based system
+        level: fail
+        ok: "{{ pf.os_release.stdout is search('(?m)^ID(_LIKE)?=.*arch') }}"
+        detail: "{{ pf.os_release.stdout | regex_search('(?m)^PRETTY_NAME=.*') | default('no os-release', true) }}"
+      - name: x86_64
+        level: fail
+        ok: "{{ pf.machine.stdout | trim == 'x86_64' }}"
+        detail: "{{ pf.machine.stdout | trim }}"
+      - name: "Omarchy {{ expected_omarchy_version }} from packages"
+        level: fail
+        ok: "{{ pf_omarchy_version == (expected_omarchy_version | string) }}"
+        detail: >-
+          {{ pf.omarchy_pkg.stdout | trim | default('omarchy package not installed', true) }}{{
+             '' if pf_omarchy_version == (expected_omarchy_version | string)
+             else '; this setup was checked against ' ~ expected_omarchy_version
+                  ~ '. Read the release notes and docs/00-security-audit.md again before changing expected_omarchy_version in vars.yml' }}
+      - name: "Channel is {{ expected_omarchy_channel }}"
+        level: fail
+        ok: >-
+          {{ expected_omarchy_channel in pf.channel_mirror.stdout
+             and expected_omarchy_channel in pf.channel_pkgs.stdout }}
+        detail: "{{ (pf.channel_mirror.stdout_lines + pf.channel_pkgs.stdout_lines) | join(' ') }}"
+      - name: "{{ login_user }} is in wheel"
+        level: fail
+        ok: "{{ 'wheel' in pf_login_groups }}"
+        detail: "{{ pf_login_groups | join(' ') }}"
+      - name: "{{ login_user }} is not in docker"
+        level: fail
+        ok: "{{ 'docker' not in pf_login_groups }}"
+        detail: "{{ pf_login_groups | join(' ') }}"
+      - name: No passwordless sudo grant is active
+        level: fail
+        ok: "{{ pf.nopasswd_grants.stdout | trim | length == 0 }}"
+        detail: "{{ pf.nopasswd_grants.stdout | trim | default('none', true) }}"
+      - name: "{{ restricted_user }} and UID {{ restricted_uid }} are free, or already ours"
+        level: fail
+        ok: >-
+          {{ (pf_restricted == '' and pf_uid_owner == '')
+             or pf_restricted == restricted_user ~ ':' ~ restricted_uid }}
+        detail: "user: {{ pf_restricted | default('absent', true) }}; uid owner: {{ pf_uid_owner | default('free', true) }}"
+      - name: UFW is active
+        level: fail
+        ok: "{{ 'Status: active' in pf.ufw.stdout }}"
+        detail: "{{ pf.ufw.stdout_lines | first | default('no output') }}"
+      - name: Root filesystem is btrfs
+        level: fail
+        ok: "{{ pf.root_fstype.stdout | trim == 'btrfs' }}"
+        detail: "{{ pf.root_fstype.stdout | trim }}"
+      - name: Snapper has a root configuration
+        level: fail
+        ok: "{{ pf.snapper.stdout is search('(?m)^root,') }}"
+        detail: "{{ pf.snapper.stdout_lines[:3] | join(' / ') }}"
+      - name: "Host name is {{ target_hostname }}"
+        level: warn
+        ok: "{{ pf.hostname.stdout | trim == target_hostname }}"
+        detail: "{{ pf.hostname.stdout | trim }}"
+      - name: "Disk encryption matches vars.yml (disk_encrypted: {{ disk_encrypted | bool | lower }})"
+        level: fail
+        ok: "{{ (pf_luks_count != '0') == (disk_encrypted | bool) }}"
+        detail: >-
+          {{ pf_luks_count }} encrypted volume(s){{
+             '' if (pf_luks_count != '0') == (disk_encrypted | bool)
+             else '; encryption is chosen in the installer and cannot be changed afterwards. Reinstall as INSTALL.md Phase 0 describes, or change disk_encrypted in vars.yml' }}
+      - name: No autologin configured
+        level: warn
+        ok: "{{ 'autologin' not in (pf.sddm.stdout | lower) }}"
+        detail: >-
+          without disk encryption Omarchy keeps it for the first boot only;
+          the core phase removes it in any case
+      - name: SSH accepts keys only
+        level: warn
+        ok: "{{ pf.sshd.stdout is search('(?mi)^passwordauthentication no') }}"
+        detail: "{{ pf.sshd.stdout | regex_search('(?mi)^passwordauthentication .*') | default('not reported', true) }}"
+      - name: Wired network is connected
+        level: warn
+        ok: "{{ pf.wired.stdout | trim | length > 0 }}"
+        detail: "{{ pf.wired.stdout | trim | default('no connected ethernet device', true) }}"
+      - name: Mullvad and Tailscale are in the configured repositories
+        level: warn
+        ok: >-
+          {{ 'error' not in pf.repo_vpn.stdout
+             and pf.repo_vpn.stdout is search('mullvad-vpn-daemon')
+             and pf.repo_vpn.stdout is search('tailscale') }}
+        detail: "{{ pf.repo_vpn.stdout_lines | select('search', '^(Name|Version|error)') | join(' ') }}"
+      - name: nft command is available
+        level: warn
+        ok: "{{ 'nft CLI not installed' not in pf.nft.stdout }}"
+        detail: "if missing, the nftables package has to be installed in the VPN phase"
+
+- name: Split results
+  ansible.builtin.set_fact:
+    pf_failed: "{{ pf_checks | selectattr('level', 'equalto', 'fail') | rejectattr('ok') | map(attribute='name') | list }}"
+    pf_warned: "{{ pf_checks | selectattr('level', 'equalto', 'warn') | rejectattr('ok') | map(attribute='name') | list }}"
+
+- name: Write the report on this machine
+  ansible.builtin.template:
+    src: "{{ repo_root }}/templates/preflight-report.md.j2"
+    dest: "{{ pf_report_path }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  check_mode: false
+
+- name: Show the summary
+  ansible.builtin.debug:
+    msg:
+      report: "{{ pf_report_path }}"
+      failed: "{{ pf_failed }}"
+      warnings: "{{ pf_warned }}"

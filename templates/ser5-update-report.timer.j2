@@ -1,0 +1,11 @@
+# Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+[Unit]
+Description=Weekly report of pending updates and known-vulnerable packages
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

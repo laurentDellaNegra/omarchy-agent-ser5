@@ -1,0 +1,223 @@
+---
+# Read-only probes run by playbooks/00-preflight.yml. None of them changes the target.
+#   id     key the checks and the report refer to
+#   root   run with sudo (default: no)
+#   ref    audit finding or plan section the output informs
+# Output goes into a local report, so no probe may print a secret:
+# no shadow hashes, no private keys, no authorized_keys contents.
+
+preflight_probes:
+  # --- Platform -------------------------------------------------------------
+  - id: os_release
+    title: OS release
+    cmd: cat /etc/os-release
+  - id: machine
+    title: Architecture
+    cmd: uname -m
+  - id: kernel
+    title: Kernel and systemd
+    cmd: uname -r; systemctl --version | head -1
+  - id: omarchy_pkg
+    title: Omarchy package
+    cmd: pacman -Q omarchy
+  - id: omarchy_related
+    title: Omarchy-related packages
+    cmd: pacman -Q omarchy-settings omarchy-keyring linux-omarchy omarchy-dev 2>&1 || true
+  - id: channel_mirror
+    title: Arch mirror channel
+    ref: F7
+    cmd: grep -Eo 'https://[a-z-]*mirror\.omarchy\.org' /etc/pacman.d/mirrorlist | sort -u || true
+  - id: channel_pkgs
+    title: Omarchy package channel
+    ref: F7
+    cmd: grep -Eo 'https://pkgs\.omarchy\.org/[a-z]+/' /etc/pacman.conf | sort -u || true
+  - id: hostname
+    title: Host name
+    cmd: hostnamectl hostname
+
+  # --- Accounts and privilege -------------------------------------------------
+  - id: account_status
+    title: Password status of root and the admin
+    ref: F3
+    root: true
+    cmd: passwd -S root; passwd -S {{ login_user }}
+  - id: login_groups
+    title: Admin's groups
+    ref: S3
+    cmd: id -nG {{ login_user }}
+  - id: privileged_groups
+    title: Members of privileged groups
+    ref: S3
+    cmd: getent group wheel docker input video render kvm
+  - id: restricted_user
+    title: Does the restricted user already exist
+    cmd: "getent passwd {{ restricted_user }} | cut -d: -f1,3"
+  - id: restricted_uid
+    title: Who owns the UID reserved for the restricted user
+    cmd: "getent passwd {{ restricted_uid }} | cut -d: -f1"
+  - id: human_users
+    title: Accounts with a login shell
+    cmd: "grep -Ev '(nologin|/bin/false)$' /etc/passwd | cut -d: -f1,3,7"
+  - id: sudoers
+    title: sudoers drop-ins and the admin's rights
+    ref: F2, S4
+    root: true
+    cmd: ls -l /etc/sudoers.d/; sudo -l -U {{ login_user }}
+  - id: nopasswd_grants
+    title: Passwordless sudo grants
+    ref: F2
+    root: true
+    cmd: ls /etc/sudoers.d/ | grep -E '^99-omarchy-(permanent-)?nopasswd' || true
+  - id: pam
+    title: PAM settings for su and lockout
+    ref: F3, F5
+    cmd: >-
+      grep -n pam_wheel /etc/pam.d/su /etc/pam.d/su-l;
+      grep -n faillock /etc/pam.d/system-auth /etc/pam.d/polkit-1 2>&1;
+      grep -Ev '^\s*(#|$)' /etc/security/faillock.conf || true
+  - id: polkit
+    title: polkit admin identities and local rules
+    ref: F5
+    root: true
+    cmd: cat /usr/share/polkit-1/rules.d/50-default.rules; ls -l /etc/polkit-1/rules.d/ 2>&1
+  - id: homes
+    title: Home directory permissions
+    cmd: stat -c '%a %U:%G %n' /home/*
+  - id: linger
+    title: Logged-in users and lingering
+    cmd: loginctl list-users --no-pager; ls /var/lib/systemd/linger 2>&1 || true
+
+  # --- Login and session ------------------------------------------------------
+  - id: sddm
+    title: Login manager configuration
+    ref: F4
+    cmd: ls -l /etc/sddm.conf.d/ 2>&1; cat /etc/sddm.conf.d/*.conf 2>&1 || true
+  - id: sleep
+    title: Sleep configuration
+    ref: plan 4.4
+    cmd: >-
+      ls -l /etc/systemd/sleep.conf.d/ 2>&1;
+      systemd-analyze cat-config systemd/sleep.conf 2>&1 | grep -Ev '^\s*(#|$)' || true
+  - id: hyprland
+    title: Compositor version
+    ref: V4
+    cmd: pacman -Q hyprland uwsm 2>&1 || true
+
+  # --- Services and network ---------------------------------------------------
+  - id: enabled_units
+    title: Enabled units
+    ref: F9
+    cmd: systemctl list-unit-files --state=enabled --no-pager
+  - id: service_state
+    title: State of the services the plan touches
+    ref: F9
+    cmd: >-
+      for u in sshd ufw systemd-resolved NetworkManager docker.socket docker
+      avahi-daemon cups cups-browsed bluetooth sddm; do
+      printf '%-20s %s\n' "$u" "$(systemctl is-active "$u" 2>&1)"; done
+  - id: listeners
+    title: Listening sockets
+    ref: F9
+    root: true
+    cmd: ss -tulpn
+  - id: ufw
+    title: UFW status
+    ref: S1
+    root: true
+    cmd: ufw status verbose
+  - id: nft
+    title: nftables ruleset
+    ref: plan 4.5
+    root: true
+    cmd: >-
+      if command -v nft >/dev/null; then nft list ruleset | head -200;
+      else echo 'nft CLI not installed'; fi
+  - id: network
+    title: Interfaces, routes and routing rules
+    ref: plan 4.4
+    cmd: >-
+      ip -br addr; echo; ip route; echo; ip rule; echo;
+      nmcli -t -f DEVICE,TYPE,STATE device 2>&1 || true
+  - id: wired
+    title: Connected wired interface
+    ref: plan 4.4
+    cmd: nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | grep ':ethernet:connected' || true
+  - id: dns
+    title: DNS resolver
+    cmd: resolvectl status --no-pager 2>&1 | head -40 || true
+  - id: sshd
+    title: Effective SSH daemon settings
+    ref: F11
+    root: true
+    cmd: >-
+      ssh -V 2>&1; ls -l /etc/ssh/sshd_config.d/;
+      sshd -T | grep -Ei '^(port|addressfamily|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|authenticationmethods|allowusers|allowtcpforwarding|allowagentforwarding|x11forwarding|maxauthtries|persourcepenalties) '
+  - id: host_keys
+    title: SSH host key fingerprints
+    cmd: for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done
+
+  # --- Kernel -----------------------------------------------------------------
+  - id: sysctl
+    title: Kernel hardening settings
+    ref: F15
+    cmd: >-
+      sysctl kernel.kptr_restrict kernel.dmesg_restrict kernel.yama.ptrace_scope
+      kernel.unprivileged_bpf_disabled kernel.io_uring_disabled kernel.kexec_load_disabled
+      net.core.bpf_jit_harden fs.suid_dumpable fs.protected_regular fs.protected_symlinks
+      user.max_user_namespaces net.ipv4.conf.all.rp_filter net.ipv4.conf.default.rp_filter
+      net.ipv4.conf.all.src_valid_mark net.ipv6.conf.all.disable_ipv6 2>&1 || true
+  - id: kernel_config
+    title: Kernel features the firewall design relies on
+    ref: V3
+    cmd: >-
+      zgrep -E '^CONFIG_(NF_TABLES|NFT_CT|NFT_FIB_INET|NF_CONNTRACK_MARK|NFT_MASQ|WIREGUARD|CGROUP_BPF|CGROUP_NET_CLASSID)='
+      /proc/config.gz 2>&1 || true
+
+  # --- Storage ----------------------------------------------------------------
+  - id: disks
+    title: Block devices and kernel command line
+    ref: F6
+    cmd: lsblk -o NAME,FSTYPE,SIZE,MOUNTPOINTS; cat /proc/cmdline
+  - id: root_fstype
+    title: Root filesystem type
+    cmd: findmnt -no FSTYPE /
+  - id: luks
+    title: Number of encrypted volumes
+    ref: F6
+    cmd: lsblk -no FSTYPE | grep -c crypto_LUKS || true
+  - id: snapper
+    title: Snapper configurations and recent snapshots
+    root: true
+    cmd: snapper --csvout list-configs; snapper -c root list 2>&1 | tail -8
+
+  # --- Software ---------------------------------------------------------------
+  - id: setuid
+    title: Setuid binaries
+    ref: plan 4.2
+    root: true
+    cmd: find / -xdev -perm -4000 -type f 2>/dev/null | sort
+  - id: file_caps
+    title: Binaries with file capabilities
+    ref: plan 4.2
+    root: true
+    cmd: getcap -r /usr/bin /usr/lib 2>/dev/null | sort || true
+  - id: foreign_packages
+    title: Packages not from a repository
+    ref: F8
+    cmd: pacman -Qm 2>&1 || true
+  - id: installed_packages
+    title: Packages the plan uses, if already installed
+    cmd: >-
+      pacman -Q openssh nftables iptables-nft tailscale mullvad-vpn-daemon
+      arch-audit pacman-contrib google-chrome chromium python 2>&1 || true
+  - id: repo_vpn
+    title: Mullvad and Tailscale in the configured repositories
+    ref: plan 2
+    cmd: >-
+      pacman -Si mullvad-vpn-daemon tailscale 2>&1
+      | grep -E '^(Repository|Name|Version)|^error' || true
+  - id: repo_optional
+    title: Other packages later phases may ask for
+    cmd: >-
+      pacman -Si nftables arch-audit pacman-contrib wayvnc xorg-server-xvfb 2>&1
+      | grep -E '^(Repository|Name|Version)|^error' || true

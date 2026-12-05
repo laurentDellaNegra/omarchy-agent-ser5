@@ -1,0 +1,37 @@
+# Preflight report — {{ inventory_hostname }}
+
+Generated {{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S') }} UTC. Read-only: nothing on the target was changed to produce it.
+
+Compare it with `docs/00-security-audit.md`. A difference means the audit or the plan is wrong for this machine and gets corrected before the next phase.
+
+## Checks
+
+| Result | Check | Detail |
+|---|---|---|
+{% for c in pf_checks %}
+| {{ 'PASS' if c.ok else ('FAIL' if c.level == 'fail' else 'WARN') }} | {{ c.name }} | {{ c.detail | string | replace('|', '\\|') | replace('\n', ' ') }} |
+{% endfor %}
+
+{% if pf_failed %}
+**Blocking:** {{ pf_failed | join('; ') }}.
+{% else %}
+Nothing blocking.
+{% endif %}
+
+## Probe output
+
+{% for r in pf_raw.results %}
+### {{ r.item.title }}{% if r.item.ref is defined %} ({{ r.item.ref }}){% endif %}
+
+
+`{{ r.item.id }}`{{ ', as root' if r.item.root | default(false) else '' }}, exit code {{ r.rc | default('n/a') }}
+
+```
+{{ (r.stdout | default('')) | trim }}
+{% if (r.stderr | default('')) | trim %}
+--- stderr ---
+{{ r.stderr | trim }}
+{% endif %}
+```
+
+{% endfor %}

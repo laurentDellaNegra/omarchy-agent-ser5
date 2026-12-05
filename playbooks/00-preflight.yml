@@ -1,0 +1,57 @@
+---
+# Phase 1 — preflight.
+#
+# Confirms the target is the system this repository was written for and records
+# its state before anything is hardened. Everything here only reads, except the
+# last step, which takes one Snapper snapshot and is skipped with --check.
+#
+# Run it through ./deploy.sh preflight
+
+- name: Preflight
+  hosts: all
+  gather_facts: false
+  vars_files:
+    - vars/preflight-probes.yml
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    pf_report_dir: "{{ repo_root }}/reports"
+
+  tasks:
+    - name: Run read-only probes
+      ansible.builtin.shell:
+        cmd: "{{ item.cmd }}"
+        executable: /bin/bash
+      loop: "{{ preflight_probes }}"
+      loop_control:
+        label: "{{ item.id }}"
+      become: "{{ item.root | default(false) }}"
+      register: pf_raw
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Evaluate the results and write the report
+      ansible.builtin.include_tasks: tasks/preflight-evaluate.yml
+
+    - name: Stop if a blocking check failed
+      ansible.builtin.assert:
+        that: pf_failed | length == 0
+        fail_msg: "Preflight failed: {{ pf_failed | join('; ') }}. See {{ pf_report_path }}"
+        success_msg: "Preflight passed. Report: {{ pf_report_path }}"
+
+    - name: Look for the baseline snapshot
+      ansible.builtin.command:
+        cmd: snapper --csvout -c root list --columns description
+      register: pf_snapshots
+      changed_when: false
+      check_mode: false
+      when: preflight_snapshot | bool
+
+    # No cleanup algorithm is given, so Omarchy's number-based pruning never removes it.
+    - name: Take the baseline snapshot
+      ansible.builtin.command:
+        cmd: snapper -c root create --description "{{ baseline_snapshot_description }}"
+      when:
+        - preflight_snapshot | bool
+        - baseline_snapshot_description not in pf_snapshots.stdout_lines
+      changed_when: true

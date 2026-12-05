@@ -1,0 +1,146 @@
+---
+# Sanity check — installs /usr/local/sbin/ser5-sanity-check and runs it.
+#
+# The script only reads. A failing check is reported, not treated as a failed
+# deployment, so the report is always shown in full. deploy.sh runs this
+# playbook at the end of every phase from the second core run on.
+#
+# With sanity_schedule=true (./deploy.sh verify, Phase 6) it also schedules
+# the check: daily, and five minutes after every pacman transaction, which
+# covers `omarchy update`. The trigger is a pacman hook and not Omarchy's own
+# post-update hook, because that one runs as the admin without root.
+
+- name: Sanity check
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    sanity_schedule: false
+
+  tasks:
+    - name: Create the directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/ser5, group: root, mode: "0755" }
+        - { path: /etc/ser5/phases, group: root, mode: "0755" }
+        - { path: /var/log/ser5, group: wheel, mode: "0750" }
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Install the sanity check script
+      ansible.builtin.template:
+        src: ../templates/ser5-sanity-check.sh.j2
+        dest: /usr/local/sbin/ser5-sanity-check
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "bash -n %s"
+
+    # --- Schedule (Phase 6) -------------------------------------------------
+    - name: Install the units that schedule the check
+      ansible.builtin.template:
+        src: "../templates/{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - ser5-sanity-check.service
+        - ser5-sanity-check.timer
+        - ser5-sanity-after-update.timer
+      register: sanity_units
+      when: sanity_schedule | bool
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when:
+        - sanity_schedule | bool
+        - sanity_units is changed
+
+    - name: Run the check every day
+      ansible.builtin.systemd:
+        name: ser5-sanity-check.timer
+        enabled: true
+        state: started
+      when:
+        - sanity_schedule | bool
+        - not ansible_check_mode
+
+    - name: Create the pacman hook directory
+      ansible.builtin.file:
+        path: /etc/pacman.d/hooks
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: sanity_schedule | bool
+
+    - name: Run the check after every package update
+      ansible.builtin.copy:
+        dest: /etc/pacman.d/hooks/zz-ser5-sanity.hook
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/50-sanity-check.yml).
+          [Trigger]
+          Operation = Install
+          Operation = Upgrade
+          Operation = Remove
+          Type = Package
+          Target = *
+
+          [Action]
+          Description = Scheduling the ser5 sanity check...
+          When = PostTransaction
+          Exec = /usr/bin/systemctl restart ser5-sanity-after-update.timer
+      when: sanity_schedule | bool
+
+    # --- Run ----------------------------------------------------------------
+    - name: Run the sanity check
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/ser5-sanity-check
+      register: sanity_run
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Show the report
+      ansible.builtin.debug:
+        msg: "{{ sanity_run.stdout_lines }}"
+      when: not ansible_check_mode
+
+    # A copy on the Mac, next to the preflight reports (reports/ is not
+    # committed), so the report can still be read once the terminal has
+    # scrolled past it.
+    - name: Keep a copy of the report on this machine
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir | dirname }}/reports/sanity-{{ inventory_hostname }}-{{ now(utc=true, fmt='%Y%m%d-%H%M%S') }}.txt"
+        content: "{{ sanity_run.stdout }}\n"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Show errors from the script itself
+      ansible.builtin.debug:
+        msg: "{{ sanity_run.stderr_lines }}"
+      when:
+        - not ansible_check_mode
+        - sanity_run.stderr | length > 0
+
+    - name: Point out failures
+      ansible.builtin.debug:
+        msg: "The sanity check reported failures. Fix them, then run ON THE SER5: sudo ser5-sanity-check"
+      when:
+        - not ansible_check_mode
+        - sanity_run.rc != 0

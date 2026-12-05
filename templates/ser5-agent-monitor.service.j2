@@ -1,0 +1,43 @@
+# Managed by omarchy-agent-ser5 (playbooks/60-agent-monitoring.yml).
+#
+# Follows the audit log and the journal and writes what needs the admin's
+# attention to /var/log/ser5/agent-notify.log. It runs as root because the
+# audit log is root-only, with every capability removed except the one that
+# reads the audit system's status, and it can write to one directory.
+[Unit]
+Description=Notes what {{ restricted_user }} does that needs the admin's attention
+After=auditd.service systemd-journald.service
+Wants=auditd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ser5-agent-monitor run
+Restart=always
+RestartSec=5
+
+CapabilityBoundingSet=CAP_AUDIT_CONTROL
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log/ser5
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

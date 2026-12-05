@@ -1,0 +1,15 @@
+# Managed by omarchy-agent-ser5 (playbooks/20-agent-user.yml).
+#
+# Applies to everything {{ restricted_user }} runs, however it was started.
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes
+TasksAccounting=yes
+IPAccounting=yes
+MemoryHigh={{ agent_memory_high }}
+MemoryMax={{ agent_memory_max }}
+CPUQuota={{ agent_cpu_quota }}
+TasksMax={{ agent_tasks_max }}
+{% for cidr in agent_blocked_ipv4 + agent_blocked_ipv6 %}
+IPAddressDeny={{ cidr }}
+{% endfor %}

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/20-agent-user.yml).
+#
+# Opens a terminal as {{ restricted_user }}, inside its sandbox. This is the admin's way
+# in: the account has no password and cannot log in by itself.
+#
+#   sudo ser5-agent-shell
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Run this as root, on the SER5: sudo ser5-agent-shell" >&2
+    exit 77
+fi
+exec /usr/local/sbin/ser5-agent-run "{{ restricted_shell }}" -l

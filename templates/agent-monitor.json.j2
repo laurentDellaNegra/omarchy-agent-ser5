@@ -1,0 +1,14 @@
+{{ {
+  'user': restricted_user,
+  'uid': restricted_uid,
+  'exec_key': 'ser5_agent_exec',
+  'denied_key': 'ser5_agent_denied',
+  'privilege_commands': agent_privilege_commands,
+  'protected_paths': [login_home] + agent_protected_paths,
+  'blocked_networks': agent_blocked_ipv4 + agent_blocked_ipv6,
+  'tailnet_cidr': tailscale_cidr,
+  'notify_log': '/var/log/ser5/agent-notify.log',
+  'notify_max_bytes': (agent_notify_max_mb | int) * 1048576,
+  'notify_keep': agent_notify_keep,
+  'dedupe_seconds': agent_notify_dedupe_seconds
+} | to_nice_json }}

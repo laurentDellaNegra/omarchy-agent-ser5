@@ -1,0 +1,18 @@
+# Managed by omarchy-agent-ser5 (playbooks/25-agent-display.yml).
+#
+# Lets the admin watch the agent's display. It listens on loopback only and
+# has no password of its own: reach it through an SSH port forward.
+[Unit]
+Description=VNC view of the virtual display of {{ restricted_user }} (loopback only)
+ConditionUser={{ restricted_user }}
+BindsTo=ser5-agent-display.service
+After=ser5-agent-display.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/ser5/agent-display vnc
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=ser5-agent-display.service

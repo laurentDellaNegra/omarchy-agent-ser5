@@ -1,0 +1,11 @@
+# Managed by omarchy-agent-ser5 (playbooks/50-sanity-check.yml).
+[Unit]
+Description=Daily check that the ser5 hardening still holds
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

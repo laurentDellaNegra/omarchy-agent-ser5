@@ -1,0 +1,447 @@
+---
+# Phase 2 — core hardening.
+#
+# Run twice through ./deploy.sh core:
+#   1. on the port Omarchy opened (22). sshd then listens on that port and on
+#      ssh_port, and the firewall accepts both.
+#   2. on ssh_port, once a new session on it has been verified by hand. The old
+#      port, its firewall rule and the LocalSend rules are removed.
+#
+# Every control is a file Omarchy does not ship, except the pam_wheel line in
+# /etc/pam.d/su and su-l, which PAM offers no drop-in for.
+
+- name: Core hardening
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    ssh_dropin: /etc/ssh/sshd_config.d/00-ser5-hardening.conf
+    ssh_bootstrap: "{{ (ansible_port | default(22) | int) != (ssh_port | int) }}"
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Look up the admin account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ login_user }}"
+
+    - name: Remember the admin's home
+      ansible.builtin.set_fact:
+        login_home: "{{ ansible_facts.getent_passwd[login_user][4] }}"
+
+    - name: Check that the admin has an authorized key
+      ansible.builtin.stat:
+        path: "{{ login_home }}/.ssh/authorized_keys"
+      register: core_authorized_keys
+
+    - name: Refuse to enforce key-only SSH without a key
+      ansible.builtin.assert:
+        that:
+          - core_authorized_keys.stat.exists
+          - core_authorized_keys.stat.size > 0
+        fail_msg: >-
+          {{ login_home }}/.ssh/authorized_keys is missing or empty. Run
+          omarchy-setup-security-sshd --key="..." on the machine first.
+
+    - name: Look for a passwordless sudo grant
+      ansible.builtin.find:
+        paths: /etc/sudoers.d
+        patterns: "99-omarchy-*nopasswd*"
+      register: core_nopasswd
+
+    - name: Refuse to continue with passwordless sudo active
+      ansible.builtin.assert:
+        that: core_nopasswd.matched == 0
+        fail_msg: >-
+          Passwordless sudo is switched on ({{ core_nopasswd.files | map(attribute='path') | join(', ') }}).
+          Turn it off on the machine with omarchy-sudo-passwordless, then run again.
+
+    # Omarchy 4.6 lets wheel run omarchy-install-chromium-claude as root with
+    # no password. It writes the Claude extension's manifest into the
+    # system-wide Chromium, Chrome and Edge folders, so every browser profile
+    # loads it, the agent's included. The file belongs to omarchy-settings and
+    # would come back if deleted; sudo applies the last matching rule, and this
+    # file sorts after Omarchy's.
+    - name: Refuse the Claude browser extension installer through sudo
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/zz-ser5-deny-chromium-claude
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+          # Overrides /etc/sudoers.d/omarchy-chromium-claude: the extension it
+          # installs would load in every browser profile, the agent's too.
+          %wheel ALL=(root) !/usr/bin/omarchy-install-chromium-claude
+
+    # --- Packages -----------------------------------------------------------
+    # update_cache stays off: refreshing the database without a full upgrade
+    # is how a rolling release ends up half upgraded.
+    - name: Install the core packages
+      community.general.pacman:
+        name: "{{ core_packages }}"
+        state: present
+        update_cache: false
+
+    # --- Firewall -----------------------------------------------------------
+    - name: Find the LAN subnet
+      ansible.builtin.shell:
+        cmd: |
+          dev="$(ip -4 -o route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+          ip -4 -o route show dev "$dev" scope link | awk '{print $1; exit}'
+        executable: /bin/bash
+      register: core_lan_detected
+      changed_when: false
+      check_mode: false
+      when: lan_cidr | length == 0
+
+    - name: Settle the LAN subnet
+      ansible.builtin.set_fact:
+        lan_cidr_effective: "{{ lan_cidr if lan_cidr | length > 0 else core_lan_detected.stdout | trim }}"
+
+    - name: Refuse an unusable LAN subnet
+      ansible.builtin.assert:
+        that: lan_cidr_effective is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$')
+        fail_msg: "Could not determine the LAN subnet ('{{ lan_cidr_effective }}'). Set lan_cidr in vars.yml."
+
+    - name: Keep the default policy at deny incoming
+      community.general.ufw:
+        direction: incoming
+        policy: deny
+
+    - name: Keep the default policy at allow outgoing
+      community.general.ufw:
+        direction: outgoing
+        policy: allow
+
+    - name: Accept SSH on the final port from the LAN, rate limited
+      community.general.ufw:
+        rule: limit
+        from_ip: "{{ lan_cidr_effective }}"
+        port: "{{ ssh_port }}"
+        proto: tcp
+        comment: ser5-ssh
+
+    - name: Keep the firewall enabled
+      community.general.ufw:
+        state: enabled
+
+    # --- SSH ----------------------------------------------------------------
+    - name: Validate the configured public keys
+      ansible.builtin.assert:
+        that: item is match('^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp[0-9]+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/=]+( .*)?$')
+        fail_msg: "ssh_authorized_keys holds something that is not a public key."
+        quiet: true
+      loop: "{{ ssh_authorized_keys }}"
+      loop_control:
+        label: "{{ item.split() | last }}"
+
+    - name: Restrict the admin's authorized keys to the configured list
+      ansible.builtin.copy:
+        dest: "{{ login_home }}/.ssh/authorized_keys"
+        content: "{{ ssh_authorized_keys | join('\n') }}\n"
+        owner: "{{ login_user }}"
+        group: "{{ login_user }}"
+        mode: "0600"
+      when: ssh_authorized_keys | length > 0
+
+    - name: Harden sshd
+      block:
+        - name: Install the sshd drop-in
+          ansible.builtin.template:
+            src: ../templates/sshd-00-ser5-hardening.conf.j2
+            dest: "{{ ssh_dropin }}"
+            owner: root
+            group: root
+            mode: "0644"
+            backup: true
+          register: core_sshd_dropin
+          notify: Restart sshd
+
+        - name: Validate the sshd configuration
+          ansible.builtin.command:
+            cmd: sshd -t
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Read the effective sshd configuration
+          ansible.builtin.command:
+            cmd: "sshd -T -C user={{ login_user }},host=localhost,addr=127.0.0.1"
+          register: core_sshd_effective
+          changed_when: false
+          when: not ansible_check_mode
+
+        # Keywords are compared in lower case: OpenSSH 9 prints them that way,
+        # OpenSSH 10 in CamelCase.
+        - name: Confirm the drop-in took effect
+          ansible.builtin.assert:
+            that:
+              - "'port ' ~ ssh_port in core_sshd_lines"
+              - "'permitrootlogin no' in core_sshd_lines"
+              - "'passwordauthentication no' in core_sshd_lines"
+              - "'kbdinteractiveauthentication no' in core_sshd_lines"
+              - "'authenticationmethods publickey' in core_sshd_lines"
+              - "'allowusers ' ~ login_user in core_sshd_lines"
+            fail_msg: "An earlier sshd setting overrides the drop-in."
+          vars:
+            core_sshd_lines: "{{ core_sshd_effective.stdout_lines | map('lower') | list }}"
+          when: not ansible_check_mode
+
+      rescue:
+        - name: Put the previous drop-in back
+          ansible.builtin.copy:
+            src: "{{ core_sshd_dropin.backup_file }}"
+            dest: "{{ ssh_dropin }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          when:
+            - core_sshd_dropin is changed
+            - core_sshd_dropin.backup_file is defined
+
+        # Only a drop-in this run created. One that was already in place and
+        # unchanged is left alone: the fault is then somewhere else.
+        - name: Remove the rejected drop-in
+          ansible.builtin.file:
+            path: "{{ ssh_dropin }}"
+            state: absent
+          when:
+            - core_sshd_dropin is changed
+            - core_sshd_dropin.backup_file is not defined
+
+        - name: Stop without restarting sshd
+          ansible.builtin.fail:
+            msg: >-
+              sshd rejected or ignored {{ ssh_dropin }}. A change made by this
+              run was undone and sshd was not restarted.
+
+    - name: Apply the sshd configuration now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Keep sshd enabled and running
+      ansible.builtin.systemd:
+        name: sshd
+        enabled: true
+        state: started
+
+    - name: Confirm the final port answers from this machine
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ ssh_port }}"
+        timeout: 20
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
+
+    # Only on the second run, which arrived through ssh_port.
+    - name: Close the bootstrap SSH port in the firewall
+      community.general.ufw:
+        rule: limit
+        port: "22"
+        proto: tcp
+        delete: true
+      when:
+        - not (ssh_bootstrap | bool)
+        - (ssh_port | int) != 22
+
+    - name: Remove the LocalSend rules
+      community.general.ufw:
+        rule: allow
+        port: "53317"
+        proto: "{{ item }}"
+        delete: true
+      loop:
+        - tcp
+        - udp
+      when: not (ssh_bootstrap | bool)
+
+    # Omarchy answers DNS for Docker containers on the bridge address, through
+    # systemd-resolved, and opens UFW to it from every private range. With
+    # Docker masked there is no bridge: the listener and the rules serve
+    # nothing. The rules were added at install and do not come back; the
+    # resolved drop-in belongs to omarchy-settings and would, so a later file
+    # empties the list instead of deleting it.
+    - name: Remove the Docker DNS rules
+      community.general.ufw:
+        rule: allow
+        proto: udp
+        from_ip: "{{ item }}"
+        to_ip: 172.17.0.1
+        to_port: "53"
+        delete: true
+      loop:
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+      when: "'docker.socket' in disabled_units"
+
+    - name: Stop resolved answering on the Docker bridge address
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/99-ser5-no-docker-dns.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+          # Docker is masked; an empty value clears the listener
+          # 20-docker-dns.conf adds.
+          [Resolve]
+          DNSStubListenerExtra=
+      when: "'docker.socket' in disabled_units"
+      notify: Restart systemd-resolved
+
+    # --- Root and su --------------------------------------------------------
+    # Omarchy gives root the owner's password. With it locked, a compromised
+    # local account cannot su to root even knowing that password.
+    - name: Lock the root password
+      ansible.builtin.user:
+        name: root
+        password_lock: true
+
+    # Without disk encryption Omarchy logs the owner in automatically on the
+    # first boot only, and drops the file itself at the second boot. Removing
+    # it here covers a deployment made before that second boot. On this
+    # machine the login screen is the only thing between the power button and
+    # the admin's desktop, so the sanity check fails if the file ever returns.
+    - name: Remove the automatic desktop login
+      ansible.builtin.file:
+        path: /etc/sddm.conf.d/autologin.conf
+        state: absent
+
+    # From 4.6.0 the login screen is greetd (migration 1795834060), and
+    # automatic login is an [initial_session] section of its configuration.
+    # omarchy-system-login rewrites that file; --no-autologin keeps the user
+    # shown on the login screen and drops the section.
+    - name: Look for greetd's automatic login
+      ansible.builtin.command:
+        argv: [grep, -q, '^\[initial_session\]', /etc/greetd/config.toml]
+      register: greetd_autologin
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Remove greetd's automatic login
+      ansible.builtin.command:
+        argv: [omarchy-system-login, --no-autologin]
+      when: greetd_autologin.rc == 0
+
+    - name: Keep the admin's home private
+      ansible.builtin.file:
+        path: "{{ login_home }}"
+        state: directory
+        mode: "0700"
+
+    - name: Limit su to members of wheel
+      ansible.builtin.lineinfile:
+        path: "/etc/pam.d/{{ item }}"
+        regexp: '^#?\s*auth\s+required\s+pam_wheel\.so\s+use_uid'
+        line: "auth            required        pam_wheel.so use_uid"
+        insertafter: '^auth\s+sufficient\s+pam_rootok\.so'
+      loop:
+        - su
+        - su-l
+
+    # --- Services -----------------------------------------------------------
+    - name: List which of the unwanted units exist
+      ansible.builtin.command:
+        argv: "{{ ['systemctl', 'list-unit-files', '--no-legend', '--no-pager'] + disabled_units }}"
+      register: core_unit_files
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Masked, not just disabled: socket and D-Bus activation would otherwise
+    # start them again.
+    - name: Stop and mask the unwanted units
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+        masked: true
+      loop: "{{ core_unit_files.stdout_lines | map('split') | map('first') | list }}"
+
+    - name: Create the sleep configuration directory
+      ansible.builtin.file:
+        path: /etc/systemd/sleep.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Disable suspend and hibernation
+      ansible.builtin.copy:
+        dest: /etc/systemd/sleep.conf.d/ser5-no-sleep.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5. An always-on host must not go to sleep.
+          [Sleep]
+          AllowSuspend=no
+          AllowHibernation=no
+          AllowSuspendThenHibernate=no
+          AllowHybridSleep=no
+
+    # --- Kernel settings ----------------------------------------------------
+    - name: Install the sysctl drop-in
+      ansible.builtin.template:
+        src: ../templates/sysctl-99-zz-ser5-hardening.conf.j2
+        dest: /etc/sysctl.d/99-zz-ser5-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Apply sysctl
+
+    # --- Update report ------------------------------------------------------
+    - name: Install the update report script
+      ansible.builtin.template:
+        src: ../templates/ser5-update-report.sh.j2
+        dest: /usr/local/sbin/ser5-update-report
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "bash -n %s"
+
+    - name: Install the update report units
+      ansible.builtin.template:
+        src: "../templates/ser5-update-report.{{ item }}.j2"
+        dest: "/etc/systemd/system/ser5-update-report.{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - service
+        - timer
+      notify: Reload systemd
+
+    - name: Load the new units
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the weekly update report
+      ansible.builtin.systemd:
+        name: ser5-update-report.timer
+        enabled: true
+        state: started
+      when: not ansible_check_mode
+
+  handlers:
+    - name: Restart sshd
+      ansible.builtin.systemd:
+        name: sshd
+        state: restarted
+
+    - name: Apply sysctl
+      ansible.builtin.command:
+        cmd: sysctl --system
+      changed_when: true
+
+    - name: Restart systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

@@ -1,0 +1,392 @@
+---
+# Phase 3, part 1 — the restricted user.
+#
+# Creates the account that runs the AI workloads and confines it in four
+# layers (PLAN.md section 4.2): identity, no path to privilege, isolation from
+# the rest of the machine, network and resource limits.
+#
+# Applying a changed sandbox restarts the agent's systemd manager, which stops
+# everything the agent is running.
+
+- name: Restricted user
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    agent_manager: "user@{{ restricted_uid }}.service"
+    agent_slice: "user-{{ restricted_uid }}.slice"
+    agent_skel: /etc/ser5/skel-agent
+    mise_system_tools: /etc/mise/conf.d/omarchy-tools.toml
+    mise_none: '{"all": [], "self_updating": []}'
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Look up the admin account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ login_user }}"
+
+    - name: Remember the admin's home
+      ansible.builtin.set_fact:
+        login_home: "{{ ansible_facts.getent_passwd[login_user][4] }}"
+
+    - name: Read the account database
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Refuse a UID or a name that belongs to something else
+      ansible.builtin.assert:
+        that:
+          - agent_uid_owners | length == 0 or agent_uid_owners == [restricted_user]
+          - restricted_user not in ansible_facts.getent_passwd or
+            (ansible_facts.getent_passwd[restricted_user][1] | int) == (restricted_uid | int)
+        fail_msg: >-
+          UID {{ restricted_uid }} or the name {{ restricted_user }} is already
+          used differently on this machine. Change restricted_uid in vars.yml.
+      vars:
+        agent_uid_owners: >-
+          {{ ansible_facts.getent_passwd | dict2items
+             | selectattr('value.1', 'equalto', restricted_uid | string)
+             | map(attribute='key') | list }}
+
+    # --- Identity -----------------------------------------------------------
+    - name: Create the configuration directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/ser5
+        - /etc/ser5/phases
+        - "{{ agent_skel }}"
+
+    # A minimal skeleton, not Omarchy's desktop one in /etc/skel.
+    - name: Write the agent's home skeleton
+      ansible.builtin.copy:
+        dest: "{{ agent_skel }}/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: .bash_profile
+          content: |
+            # Managed by omarchy-agent-ser5.
+            [[ -f ~/.bashrc ]] && . ~/.bashrc
+        - name: .bashrc
+          content: |
+            # Managed by omarchy-agent-ser5.
+            [[ $- != *i* ]] && return
+            case ":$PATH:" in
+                *":$HOME/.local/bin:"*) ;;
+                *) export PATH="$HOME/.local/bin:$PATH" ;;
+            esac
+            PS1='[\u@\h \W]\$ '
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create the agent's group
+      ansible.builtin.group:
+        name: "{{ restricted_user }}"
+        gid: "{{ restricted_uid }}"
+
+    - name: Create the agent's account
+      ansible.builtin.user:
+        name: "{{ restricted_user }}"
+        uid: "{{ restricted_uid }}"
+        group: "{{ restricted_user }}"
+        groups: ""
+        append: false
+        shell: "{{ restricted_shell }}"
+        create_home: true
+        skeleton: "{{ agent_skel }}"
+        password_lock: true
+        comment: Restricted agent user
+
+    - name: Look up the agent's account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ restricted_user }}"
+
+    - name: Remember the agent's home
+      ansible.builtin.set_fact:
+        agent_home: "{{ ansible_facts.getent_passwd[restricted_user][4] }}"
+
+    - name: Keep the agent's home private
+      ansible.builtin.file:
+        path: "{{ agent_home }}"
+        state: directory
+        owner: "{{ restricted_user }}"
+        group: "{{ restricted_user }}"
+        mode: "0700"
+
+    - name: Keep the agent out of sudoers
+      ansible.builtin.file:
+        path: "/etc/sudoers.d/{{ restricted_user }}"
+        state: absent
+
+    - name: Read the agent's sudo rights
+      ansible.builtin.command:
+        argv: [sudo, -l, -U, "{{ restricted_user }}"]
+      register: agent_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # sudo -l lists deny-only entries too: Omarchy's 50-asdcontrol forbids
+    # asdcontrol to every user, which prints "(ALL) !/usr/bin/asdcontrol".
+    # A line counts as a grant unless every command on it is negated.
+    - name: Refuse to continue if the agent has sudo rights
+      vars:
+        agent_sudo_grants: >-
+          {{ ((agent_sudo.stdout.split('may run the following commands')[1:] | join(''))
+              .splitlines()[1:])
+             | select('match', '.*[^ \t]')
+             | reject('match', '^[ \t]*[(][^)]*[)][ \t]*![/][^ \t,]*([ \t]*,[ \t]*![/][^ \t,]*)*[ \t]*$')
+             | list }}
+      ansible.builtin.assert:
+        that: agent_sudo_grants | length == 0
+        fail_msg: "{{ restricted_user }} has sudo rights: {{ agent_sudo_grants | join(' | ') }}"
+
+    # --- No path to privilege -----------------------------------------------
+    - name: Refuse every polkit action to the agent
+      ansible.builtin.template:
+        src: ../templates/polkit-00-ser5-agent-deny.rules.j2
+        dest: /etc/polkit-1/rules.d/00-ser5-agent-deny.rules
+        owner: root
+        group: root
+        mode: "0644"
+
+    # --- Limits and sandbox -------------------------------------------------
+    - name: Create the systemd drop-in directories
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.d"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ agent_slice }}"
+        - "{{ agent_manager }}"
+
+    - name: Limit the agent's slice
+      ansible.builtin.template:
+        src: ../templates/user-slice-10-ser5-limits.conf.j2
+        dest: "/etc/systemd/system/{{ agent_slice }}.d/10-ser5-limits.conf"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_slice_dropin
+
+    - name: Sandbox the agent's systemd manager
+      ansible.builtin.template:
+        src: ../templates/user-manager-10-ser5-sandbox.conf.j2
+        dest: "/etc/systemd/system/{{ agent_manager }}.d/10-ser5-sandbox.conf"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_manager_dropin
+
+    # Omarchy's /usr/lib/systemd/user/app.slice.d/10-oomd.conf puts ManagedOOM
+    # on app.slice. Loading it makes the user manager read /proc/1/cgroup,
+    # which ProtectProc=invisible hides: app.slice fails to load with "No such
+    # process", and every socket and service of the agent fails with it, the
+    # D-Bus socket included. A same-named drop-in linked to /dev/null in the
+    # agent's own configuration masks it for this manager only; the admin's
+    # session keeps oomd. The agent can remove the link, which only breaks
+    # its own manager.
+    - name: Create the agent's app.slice drop-in directories
+      ansible.builtin.file:
+        path: "{{ agent_home }}/{{ item }}"
+        state: directory
+        owner: "{{ restricted_user }}"
+        group: "{{ restricted_user }}"
+        mode: "0700"
+      loop:
+        - .config
+        - .config/systemd
+        - .config/systemd/user
+        - .config/systemd/user/app.slice.d
+
+    - name: Mask Omarchy's oomd drop-in on the agent's app.slice
+      ansible.builtin.file:
+        path: "{{ agent_home }}/.config/systemd/user/app.slice.d/10-oomd.conf"
+        src: /dev/null
+        state: link
+        force: true
+      register: agent_oomd_mask
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: agent_slice_dropin is changed or agent_manager_dropin is changed
+
+    # Lingering starts the manager at boot, with nobody logged in.
+    - name: Let the agent's services run without a login
+      ansible.builtin.command:
+        argv: [loginctl, enable-linger, "{{ restricted_user }}"]
+        creates: "/var/lib/systemd/linger/{{ restricted_user }}"
+
+    - name: Restart the agent's manager to apply a changed sandbox
+      ansible.builtin.systemd:
+        name: "{{ agent_manager }}"
+        state: restarted
+      when: >-
+        agent_slice_dropin is changed or agent_manager_dropin is changed
+        or agent_oomd_mask is changed
+
+    - name: Keep the agent's manager running
+      ansible.builtin.systemd:
+        name: "{{ agent_manager }}"
+        state: started
+
+    # Validation V1: the manager must be up with the sandbox in effect.
+    - name: Wait for the agent's manager
+      ansible.builtin.wait_for:
+        path: "/run/user/{{ restricted_uid }}/bus"
+        timeout: 30
+      when: not ansible_check_mode
+
+    - name: Read the manager's effective settings
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - "{{ agent_manager }}"
+          - --property=ActiveState
+          - --property=NoNewPrivileges
+          - --property=PrivateTmp
+          - --property=ProtectProc
+      register: agent_manager_state
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Confirm the manager is active
+      ansible.builtin.assert:
+        that: "'ActiveState=active' in agent_manager_state.stdout_lines"
+        fail_msg: >-
+          {{ agent_manager }} did not start with the sandbox. Read
+          journalctl -u {{ agent_manager }} on the SER5, remove the option it
+          names from agent_sandbox in vars.yml, and run this phase again.
+      when: not ansible_check_mode
+
+    - name: Confirm each sandbox option took effect
+      ansible.builtin.assert:
+        that: "(item.key ~ '=' ~ item.value) in agent_manager_state.stdout_lines"
+        fail_msg: "{{ item.key }} is not {{ item.value }} on {{ agent_manager }}."
+        quiet: true
+      loop: "{{ agent_sandbox | dict2items | selectattr('key', 'in', ['NoNewPrivileges', 'PrivateTmp', 'ProtectProc']) | list }}"
+      loop_control:
+        label: "{{ item.key }}"
+      when: not ansible_check_mode
+
+    # --- The admin's way in -------------------------------------------------
+    - name: Install the agent helper commands
+      ansible.builtin.template:
+        src: "../templates/{{ item }}.sh.j2"
+        dest: "/usr/local/sbin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "bash -n %s"
+      loop:
+        - ser5-agent-run
+        - ser5-agent-shell
+
+    - name: Run a command as the agent, inside the sandbox
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, /usr/bin/id, -un]
+      register: agent_probe
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Confirm the command ran as the agent
+      ansible.builtin.assert:
+        that: agent_probe.stdout | trim == restricted_user
+        fail_msg: "ser5-agent-run did not run as {{ restricted_user }}: {{ agent_probe.stdout }} {{ agent_probe.stderr }}"
+      when: not ansible_check_mode
+
+    # --- Tool policy (audit F8) ---------------------------------------------
+    # Omarchy's system-wide mise file declares agent CLIs that install on first
+    # use and update themselves every four hours. Until a workload is chosen
+    # and pinned, the agent gets none of them, and the admin gets none of the
+    # self-updating ones.
+    - name: Check for Omarchy's system-wide tool list
+      ansible.builtin.stat:
+        path: "{{ mise_system_tools }}"
+      register: mise_tools_file
+
+    - name: Read the system-wide tool list
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, sys, tomllib
+            with open(sys.argv[1], "rb") as handle:
+                tools = tomllib.load(handle).get("tools", {})
+            print(json.dumps({
+                "all": sorted(tools),
+                "self_updating": sorted(
+                    name for name, spec in tools.items()
+                    if isinstance(spec, dict) and "auto_update" in spec
+                ),
+            }))
+          - "{{ mise_system_tools }}"
+      register: mise_tools
+      changed_when: false
+      check_mode: false
+      when: mise_tools_file.stat.exists
+
+    - name: Create the mise policy directories
+      ansible.builtin.file:
+        path: "{{ item.home }}/{{ item.dir }}"
+        state: directory
+        owner: "{{ item.user }}"
+        group: "{{ item.user }}"
+        mode: "0700"
+      loop:
+        - { user: "{{ restricted_user }}", home: "{{ agent_home }}", dir: .config }
+        - { user: "{{ restricted_user }}", home: "{{ agent_home }}", dir: .config/mise }
+        - { user: "{{ restricted_user }}", home: "{{ agent_home }}", dir: .config/mise/conf.d }
+        - { user: "{{ login_user }}", home: "{{ login_home }}", dir: .config/mise }
+        - { user: "{{ login_user }}", home: "{{ login_home }}", dir: .config/mise/conf.d }
+      loop_control:
+        label: "{{ item.home }}/{{ item.dir }}"
+      when: mise_tools_file.stat.exists
+
+    - name: Write the mise policy
+      ansible.builtin.copy:
+        dest: "{{ item.home }}/.config/mise/conf.d/ser5-policy.toml"
+        owner: "{{ item.user }}"
+        group: "{{ item.user }}"
+        mode: "0600"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/20-agent-user.yml).
+          # {{ item.why }}
+          [settings]
+          disable_tools = {{ item.tools | to_json }}
+      loop:
+        - user: "{{ restricted_user }}"
+          home: "{{ agent_home }}"
+          why: No tool from Omarchy's system-wide list is installed for this account until a workload is chosen and its version pinned.
+          tools: "{{ (mise_tools.stdout | default(mise_none) | from_json).all }}"
+        - user: "{{ login_user }}"
+          home: "{{ login_home }}"
+          why: The self-updating agent CLIs are not run from the admin account.
+          tools: "{{ (mise_tools.stdout | default(mise_none) | from_json).self_updating }}"
+      loop_control:
+        label: "{{ item.home }}"
+      when: mise_tools_file.stat.exists
+
+    # --- Marker -------------------------------------------------------------
+    - name: Record that the agent phase is deployed
+      ansible.builtin.copy:
+        dest: /etc/ser5/phases/agent
+        owner: root
+        group: root
+        mode: "0644"
+        content: "Deployed by playbooks/20-agent-user.yml. The sanity check tests this phase while the file exists.\n"

@@ -1,0 +1,10 @@
+# Managed by omarchy-agent-ser5 (playbooks/40-remote-access.yml).
+[Unit]
+Description=Check and repair what remote access to the SER5 depends on
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ser5-net-watchdog
+RuntimeDirectory=ser5-net-watchdog
+RuntimeDirectoryPreserve=yes

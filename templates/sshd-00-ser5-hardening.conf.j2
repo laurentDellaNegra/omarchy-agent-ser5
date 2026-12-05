@@ -1,0 +1,39 @@
+# Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+#
+# sshd keeps the first value it reads for most settings, and this file sorts
+# ahead of Omarchy's 10-omarchy-hardening.conf and Arch's 99-archlinux.conf,
+# so the values here are the effective ones. Port is the exception: every
+# Port line adds a listener.
+
+Port {{ ssh_port }}
+{% if ssh_bootstrap | bool %}
+# First core run: the port this deployment arrived on stays open until the new
+# one has been verified. The second run removes this line.
+Port {{ ansible_port | default(22) }}
+{% endif %}
+AddressFamily inet
+
+PermitRootLogin no
+AllowUsers {{ login_user }}
+
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+
+MaxAuthTries 3
+MaxSessions 3
+LoginGraceTime 30
+PerSourcePenalties {{ ssh_per_source_penalties }}
+
+ClientAliveInterval 300
+ClientAliveCountMax 2
+
+X11Forwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+PermitTunnel no
+GatewayPorts no
+AllowTcpForwarding {{ ssh_allow_tcp_forwarding }}
+PermitOpen {{ ssh_permit_open }}

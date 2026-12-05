@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/40-remote-access.yml).
+#
+# Run every two minutes by ser5-net-watchdog.timer. It checks the three things
+# remote access depends on and repairs what it safely can:
+#
+#   1. the table inet ser5 is loaded            -> reloads it
+#   2. Mullvad's firewall accepts the mark      -> cannot repair; says so
+#   3. tailscaled is connected to the tailnet   -> restarts it after several
+#                                                  failed checks in a row
+#
+# Every repair is one ACTION line in the log below. The target is none.
+set -uo pipefail
+
+LOG=/var/log/ser5/net-watchdog.log
+STATE_DIR=/run/ser5-net-watchdog
+CT_MARK="{{ mullvad_ct_mark }}"
+RESTART_AFTER="{{ watchdog_restart_after }}"
+LOG_KEEP_LINES=2000
+
+mkdir -p "${STATE_DIR}"
+
+record() {
+    local level="$1"
+    shift
+    printf '%s %s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${level}" "$*" >>"${LOG}"
+    logger -t ser5-net-watchdog -- "${level} $*"
+    if [[ "$(wc -l <"${LOG}")" -gt $((LOG_KEEP_LINES * 2)) ]]; then
+        tail -n "${LOG_KEEP_LINES}" "${LOG}" >"${LOG}.tmp" && mv "${LOG}.tmp" "${LOG}"
+    fi
+}
+
+# A condition that lasts is reported once an hour, not every two minutes.
+record_hourly() {
+    local name="$1" level="$2" stamp
+    shift 2
+    stamp="${STATE_DIR}/${name}.stamp"
+    if [[ ! -e "${stamp}" || -n "$(find "${stamp}" -mmin +60 2>/dev/null)" ]]; then
+        record "${level}" "$@"
+        touch "${stamp}"
+    fi
+}
+
+# --- 1. Our table ------------------------------------------------------------
+if ! nft list table inet ser5 >/dev/null 2>&1; then
+    if systemctl restart ser5-firewall.service && nft list table inet ser5 >/dev/null 2>&1; then
+        record ACTION "table inet ser5 was missing; reloaded it"
+    else
+        record ERROR "table inet ser5 is missing and could not be reloaded"
+    fi
+fi
+
+# --- 2. Mullvad's accept rule --------------------------------------------------
+if mullvad_table="$(nft list table inet mullvad 2>/dev/null)"; then
+    if grep -Eq "ct mark ${CT_MARK} accept" <<<"${mullvad_table}"; then
+        rm -f "${STATE_DIR}/mullvad-mark.stamp"
+    else
+        record_hourly mullvad-mark ERROR "Mullvad's firewall no longer accepts connection mark ${CT_MARK}; tailnet access through lockdown is at risk"
+    fi
+elif systemctl is-active --quiet mullvad-daemon.service; then
+    record_hourly mullvad-table WARN "mullvad-daemon is active but its firewall table is absent"
+fi
+
+# --- 3. Tailscale ------------------------------------------------------------
+if systemctl is-enabled --quiet tailscaled.service 2>/dev/null; then
+    state="$(tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    status = json.load(sys.stdin)
+except Exception:
+    print("unreachable")
+else:
+    backend = status.get("BackendState", "unknown")
+    online = (status.get("Self") or {}).get("Online", False)
+    print("ok" if backend == "Running" and online else backend if backend != "Running" else "offline")
+' 2>/dev/null)"
+    state="${state:-unreachable}"
+    fails_file="${STATE_DIR}/tailscale.fails"
+    case "${state}" in
+        ok)
+            rm -f "${fails_file}" "${STATE_DIR}/tailscale-login.stamp"
+            ;;
+        NeedsLogin | NeedsMachineAuth)
+            record_hourly tailscale-login ERROR "Tailscale needs a login (${state}); a restart would not help"
+            ;;
+        *)
+            fails=$(($(cat "${fails_file}" 2>/dev/null || echo 0) + 1))
+            if ((fails >= RESTART_AFTER)); then
+                if systemctl restart tailscaled.service; then
+                    record ACTION "tailscaled was '${state}' for ${fails} checks in a row; restarted it"
+                else
+                    record ERROR "tailscaled was '${state}' for ${fails} checks in a row and could not be restarted"
+                fi
+                rm -f "${fails_file}"
+            else
+                echo "${fails}" >"${fails_file}"
+            fi
+            ;;
+    esac
+fi
+
+exit 0

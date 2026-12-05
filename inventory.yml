@@ -1,0 +1,21 @@
+---
+# The connection uses one SSH key only: the one held by the Proton Pass SSH
+# agent. The .pub file is a selector, not a secret; it tells ssh which of the
+# agent's keys to offer. Proton Pass must be unlocked when deploying.
+# Override the two paths on a Mac where they differ:
+#   SER5_SSH_AGENT_SOCK   the Proton Pass agent socket
+#   SER5_SSH_PUBLIC_KEY   the public key to select
+all:
+  vars:
+    ser5_ssh_agent_sock: "{{ lookup('env', 'SER5_SSH_AGENT_SOCK') | default('~/.ssh/proton-pass-ssh-agent.sock', true) }}"
+    ser5_ssh_public_key: "{{ lookup('env', 'SER5_SSH_PUBLIC_KEY') | default('~/.ssh/public-keys/proton-client.pub', true) }}"
+  hosts:
+    omarchy-ser5:
+      ansible_host: "{{ lookup('env', 'SER5_IP') }}"
+      ansible_user: laurent
+      ansible_port: "{{ lookup('env', 'SER5_SSH_PORT') | default('22', true) }}"
+      ansible_ssh_common_args: >-
+        -o AddressFamily=inet
+        -o IdentityAgent={{ ser5_ssh_agent_sock }}
+        -o IdentityFile={{ ser5_ssh_public_key }}
+        -o IdentitiesOnly=yes

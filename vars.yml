@@ -1,0 +1,249 @@
+---
+# Settings shared by every phase. Phases add their own section as they are written.
+
+# Accounts
+login_user: laurent          # admin; the only account allowed over SSH
+restricted_user: agent       # runs the AI workloads; no privileges
+restricted_uid: 1100         # fixed, because firewall and systemd rules refer to it
+
+# Host name given at install time
+target_hostname: omarchy-ser5
+
+# How the disk was installed (decision D2 in PLAN.md). Not encrypted: the
+# machine starts by itself after a reboot or a power cut, with nothing typed at
+# its keyboard, and whoever takes the drive can read everything on it.
+# Preflight fails when the installed machine does not match this value.
+disk_encrypted: false
+
+# Omarchy release the playbooks and the audit were checked against: the latest
+# stable. Preflight fails on any other release. The sanity check warns once an
+# update has moved the machine to another one.
+expected_omarchy_version: "4.6.0"
+expected_omarchy_channel: stable
+
+# Preflight takes one Snapper snapshot that is never cleaned up automatically,
+# so there is always a pre-hardening state to boot back into.
+preflight_snapshot: true
+baseline_snapshot_description: "ser5 baseline before hardening"
+
+# --- Core hardening (Phase 2) ------------------------------------------------
+
+# SSH. The first core run keeps the current port open next to this one; the
+# second run, made through this port, closes the old one.
+ssh_port: 2222
+# Quoted on purpose: a bare no is a YAML boolean. "local" with loopback ports
+# in ssh_permit_open allows only forwards to those ports: here the agent
+# display's VNC server (agent_display_vnc below). Back to "no" and none to
+# allow no forward at all.
+ssh_allow_tcp_forwarding: "local"
+ssh_permit_open: "127.0.0.1:5900"
+# OpenSSH's built-in answer to brute force; replaces fail2ban.
+ssh_per_source_penalties: "authfail:30s noauth:5s grace-exceeded:30s crash:90s max:1h min:30s"
+# Public keys allowed to log in as login_user. Empty leaves authorized_keys as
+# it is. When set, every key not listed here is removed.
+ssh_authorized_keys: []
+
+# Network SSH is accepted from, for example "192.168.1.0/24". Empty means the
+# subnet of the interface that holds the default route.
+lan_cidr: ""
+
+# Installed with pacman -S --needed, never with a database refresh.
+core_packages:
+  - pacman-contrib    # checkupdates, for the weekly report
+  - arch-audit        # known-vulnerable installed packages, for the weekly report
+  - ghostty-terminfo  # xterm-ghostty for every user, so sudo works over SSH from Ghostty on the Mac
+
+# Stopped and masked. Remove a line to keep that service (printing, Bluetooth).
+disabled_units:
+  - avahi-daemon.service
+  - avahi-daemon.socket
+  - cups.service
+  - cups.socket
+  - cups.path
+  - cups-browsed.service
+  - bluetooth.service
+  - docker.service
+  - docker.socket
+
+# Written to /etc/sysctl.d/99-zz-ser5-hardening.conf. Remove a line to drop it.
+# Reverse-path filtering is left alone: Mullvad and Tailscale depend on it.
+sysctl_hardening:
+  kernel.kptr_restrict: 2
+  kernel.dmesg_restrict: 1
+  kernel.kexec_load_disabled: 1
+  kernel.unprivileged_bpf_disabled: 1
+  net.core.bpf_jit_harden: 2
+  dev.tty.ldisc_autoload: 0
+  vm.unprivileged_userfaultfd: 0
+  fs.suid_dumpable: 0
+  # Omarchy 4.6 turns it off (99-omarchy-desktop.conf). On, a process that
+  # takes split locks, the agent's included, is slowed instead of stalling
+  # every other core.
+  kernel.split_lock_mitigate: 1
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.all.secure_redirects: 0
+  net.ipv4.conf.default.secure_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.default.send_redirects: 0
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv4.conf.default.accept_source_route: 0
+  net.ipv6.conf.all.accept_redirects: 0
+  net.ipv6.conf.default.accept_redirects: 0
+
+# --- The agent user (Phase 3) ------------------------------------------------
+
+restricted_shell: /usr/bin/bash
+
+# Limits on everything the agent runs together (user-<uid>.slice).
+# Percentages of memory are of the machine's RAM; CPUQuota is in percent of
+# one core, so 800% is eight cores' worth.
+agent_memory_high: "50%"
+agent_memory_max: "60%"
+agent_cpu_quota: "800%"
+agent_tasks_max: 4096
+
+# Destinations the agent may never reach: private ranges, link-local and the
+# tailnet. Enforced twice, by systemd on the slice and by the firewall table.
+agent_blocked_ipv4:
+  - 10.0.0.0/8
+  - 100.64.0.0/10
+  - 169.254.0.0/16
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+agent_blocked_ipv6:
+  - fc00::/7
+  - fe80::/10
+
+# Sandbox of the agent's systemd manager (user@<uid>.service). Everything the
+# agent runs inherits it. Remove a line to relax that one control; the sanity
+# check then reports it as a difference.
+# ProtectClock is left out on purpose: it restricts device access as a side
+# effect, which would cut the display off from the GPU's render node.
+agent_sandbox:
+  NoNewPrivileges: "yes"
+  PrivateTmp: "yes"
+  ProtectProc: invisible
+  ProtectKernelLogs: "yes"
+  ProtectKernelModules: "yes"
+  RestrictSUIDSGID: "yes"
+  LimitCORE: "0"
+# Hidden from the agent. The admin's home is added automatically.
+agent_inaccessible_paths:
+  - /root
+  - /boot
+
+# Virtual display. Backends:
+#   xvfb       a virtual X server; installs the package xorg-server-xvfb
+#   hyprland   Hyprland with no screen attached; does not start with Hyprland
+#              0.56 (validation V4, docs/03-agent-display.md)
+agent_display_backend: xvfb
+agent_display_resolution: 1920x1080
+# false uses the GPU through its render node, which any local user may open.
+# true renders on the CPU.
+agent_display_software_rendering: false
+# Watching and using the display from the Mac (mouse and keyboard included),
+# to step in when the agent is stuck (CAPTCHA, sign-in). On: installs a VNC
+# server (wayvnc for hyprland, x11vnc for xvfb), bound to loopback, and needs
+# ssh_allow_tcp_forwarding: "local" and
+# ssh_permit_open: "127.0.0.1:<agent_display_vnc_port>" above, followed by
+# ./deploy.sh core and ./deploy.sh agent.
+agent_display_vnc: true
+agent_display_vnc_port: 5900
+# Flags for the agent's Chromium, one per line in its
+# ~/.config/chromium-flags.conf. basic: passwords and cookies are kept in its
+# profile, not in a GNOME keyring nobody is there to unlock.
+agent_chromium_flags:
+  - --password-store=basic
+
+# Agent CLIs Omarchy 4.6 installs as pacman packages, for every user, from
+# Install > AI (bin/omarchy-install-ai-cli). The sanity check warns when one
+# is installed, since the agent account can then run it too.
+agent_cli_packages:
+  - claude-code
+  - openai-codex
+  - grok-cli
+  - opencode
+  - github-copilot-cli
+  - crush-bin
+  - cursor-cli
+  - antigravity-cli
+  - muse-code
+  - oh-my-pi
+  - openrouter-ori
+  - kimi-code
+  - qwen-code
+  - deepseek-dsh
+  - minimax-code
+  - freebuff
+  - kilocode-cli
+  - devin-cli
+  - amp-cli
+
+# --- Mullvad (Phase 4) -------------------------------------------------------
+
+vpn_packages:
+  - mullvad-vpn-daemon    # daemon and CLI only, from Arch extra
+  - nftables
+mullvad_interface: wg0-mullvad
+# Group allowed to use Mullvad's control socket. Everyone else, the agent
+# included, cannot read the account number or change the VPN.
+mullvad_socket_group: wheel
+# The two marks Mullvad documents for manual split tunnelling.
+mullvad_ct_mark: "0x00000f41"
+mullvad_fw_mark: "0x6d6f6c65"
+# IPv6 is switched off for the whole machine except loopback.
+disable_ipv6: true
+
+# --- Tailscale (Phase 5) -----------------------------------------------------
+
+tailscale_packages:
+  - tailscale
+tailscale_interface: tailscale0
+tailscale_cidr: 100.64.0.0/10
+# Name on the tailnet. It takes over from the retired Debian server.
+tailscale_hostname: ser5
+# A tagged node has no key expiry. The tag must exist in the tailnet policy.
+tailscale_tag: "tag:ser5"
+# The mark tailscaled puts on every packet it sends, and its mask.
+tailscale_fwmark: "0x00080000"
+tailscale_fwmark_mask: "0x00ff0000"
+# Consecutive failed checks (one every two minutes) before tailscaled is restarted.
+watchdog_restart_after: 3
+
+# --- Sanity check (Phase 6) --------------------------------------------------
+
+# Address the checks use to see which public IP the machine exits from.
+vpn_check_url: https://am.i.mullvad.net/connected
+vpn_check_expect: "You are connected to Mullvad"
+
+# --- Agent monitoring (Phase 7) ----------------------------------------------
+
+# Programs whose start by the agent is written to the notification log.
+agent_privilege_commands:
+  - sudo
+  - su
+  - pkexec
+  - mount
+  - umount
+  - mullvad
+  - mullvad-exclude
+  - tailscale
+  - passwd
+  - newgrp
+# A refused access under one of these is written to the notification log.
+# The admin's home is added automatically.
+agent_protected_paths:
+  - /root
+  - /boot
+  - /etc/shadow
+# Notification log: rotated by the monitor itself when it passes this size.
+agent_notify_max_mb: 5
+agent_notify_keep: 8
+# Identical events inside this window are written once, with a count.
+agent_notify_dedupe_seconds: 60
+# Audit log: auditd rotates on size. Total is file size times number of files.
+agent_audit_max_file_mb: 50
+agent_audit_num_logs: 8
+# Upper bound for the whole journal.
+journal_max_use: 1G

@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+
+# Ansible
+*.retry
+.ansible/
+ansible.log
+
+# Secrets (never commit)
+.env
+*.env
+secrets/
+vault-password.txt
+*.vault-password
+
+# Preflight and sanity reports describe one machine; keep them local
+reports/*
+!reports/.gitkeep
+
+# Editor
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc

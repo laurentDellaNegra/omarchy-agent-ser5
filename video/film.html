@@ -1,0 +1,702 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<title>Give it the computer. Keep the keys. — omarchy-agent-ser5</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;800&family=JetBrains+Mono:wght@500;700&display=block" rel="stylesheet">
+</head><body><canvas></canvas>
+<script src="vendor/film.js"></script>
+<script>
+// An explainer of the omarchy-agent-ser5 setup, built on every-frame-is-code's runtime/film.js.
+// Script, sources and the shot table: SCRIPT.md next to this file.
+const { ink, fx, audio: A, util: { clamp, lerp, ease, TAU, alpha, spring, mix } } = Film;
+const W = 1920, H = 1080;
+const MONO = '"JetBrains Mono", monospace';
+
+// ---------------------------------------------------------------- layout: a tiling desktop
+const BAR = { x: 60, y: 30, w: 1800, h: 46 };
+const TL = { x: 60, y: 92, w: 740, h: 916 };      // text tile
+const TR = { x: 816, y: 92, w: 1044, h: 916 };    // picture tile: a window onto the world
+const PC = [TR.x + TR.w / 2, TR.y + TR.h / 2];
+
+// ---------------------------------------------------------------- the world (one diagram, fixed coordinates)
+const BX = { x: 1010, y: 330, w: 690, h: 510, r: 26 };   // the machine
+const LR = { x: 1035, y: 430, w: 265, h: 210 };          // laurent's room
+const AR = { x: 1330, y: 430, w: 345, h: 385 };          // the agent's room
+const LG = { x: 1035, y: 665, w: 265, h: 150 };          // services, later the log
+const DS = { x: 1352, y: 452, w: 210, h: 118 };          // the virtual display
+const LM = { x: 1352, y: 735 };                          // the limit meters
+const HOME = [1600, 640];                                // where the agent sits
+const P22 = 480, P2222 = 575, LINKY = 583, TSY = 567;    // doors on the left wall, and where links enter
+const MAC = [895, 583], ROUTER = [900, 828], RMAC = [905, 245];
+const TUNX = 1450, TSD = [1180, 380], GATEX = 1180;
+const NET = { cx: 1400, cy: -340, r: 540 };              // the internet: a horizon above the box
+const arcY = x => NET.cy + Math.sqrt(NET.r * NET.r - (x - NET.cx) ** 2);
+
+const CAM = {                                            // [world x, world y, zoom] put at the tile's center
+  hook: [1290, 585, 1.1], ask: [1300, 585, 1.1], wide: [1330, 545, .98], box: [1300, 600, 1.12],
+  wall: [965, 530, 2.0], wall2: [1090, 520, 1.6], room: [1535, 590, 1.8], rooms: [1350, 590, 1.38], svc: [1215, 690, 1.7],
+  top: [1400, 330, 1.45], up: [1450, 430, 1.3], twist: [1150, 300, 1.8], log: [1168, 740, 2.6], reach: [1330, 700, 1.7],
+};
+
+// probes: the agent reaching for something. stop = fraction of the path where it is refused.
+const PROBE = {
+  sudo: { pts: [1600, 640, 1760, 575], stop: 75 / 160, stamp: 'REFUSED', so: [-96, -30], tag: ['ROOT', 1752, 548] },
+  home: { pts: [1600, 640, 1165, 535], stop: 270 / 435, stamp: 'NO ACCESS', so: [14, 30] },
+  lan: { pts: [1600, 640, 1600, 828, 1010, 828, 938, 828], stop: 778 / 853, stamp: 'DROPPED', so: [16, -26] },
+  net: { pts: [1600, 640, 1600, 400, 1450, 400, 1450, arcY(1450)], stop: 1, ok: true, stamp: 'ALLOWED', so: [18, 30] },
+  log: { pts: [1600, 640, 1300, 740], stop: 270 / 300, stamp: 'NO ACCESS', so: [14, -28] },
+};
+const REACH = [                                          // the uncontained agent, shot 2: [x, y, label, lx, ly, align]
+  [1740, 575, 'ROOT', 1740, 548, 'center'], [965, 480, 'YOUR FILES', 905, 452, 'left'],
+  [965, 800, 'YOUR LAN', 905, 828, 'left'], [1355, 285, 'THE INTERNET', 1355, 246, 'center'],
+];
+const LOGLINES = [
+  ['21:14:03Z ', 'WARN privilege sudo -n true'],
+  ['21:14:09Z ', 'WARN access-denied /home/laurent'],
+  ['21:14:15Z ', 'WARN net-refused dst=192.168.1.1'],
+];
+
+// layer state: what exists in the world. Each shot tweens some of these; the final values carry forward.
+const DEFAULT = {
+  tiles: 0, box: 0, agent: 0, ax: 945, ay: 585, mac: 0, link: 0, linkTo: 0, p22: 0, p22x: 0, p2222: 0, selfstart: 0, snap: 0,
+  lroom: 0, svc: 0, svcOff: 0, aroom: 0, sandbox: 0, limits: 0, disp: 0, browser: 0, net: 0, wall: 0, tunnel: 0, flow: 0,
+  router: 0, rmac: 0, tsd: 0, tlink: 0, tbroken: 0, tpk: 0, gate: 0, wdog: 0, log: 0, lines: 0,
+};
+
+// ---------------------------------------------------------------- small drawing helpers (colors only from T)
+function txt(ctx, str, x, y, size, color, o = {}) {
+  const a = o.a ?? 1; if (a <= 0 || !str) return;
+  ctx.save(); ctx.font = Film.font(size, o.font || MONO, o.weight || 500); ctx.letterSpacing = `${o.track ?? size * .1}px`;
+  ctx.fillStyle = color; ctx.globalAlpha *= a; ctx.textAlign = o.align || 'left'; ctx.textBaseline = o.base || 'middle';
+  ctx.fillText(str, x, y); ctx.restore();
+}
+function plen(pts) { let L = 0; for (let i = 2; i < pts.length; i += 2) L += Math.hypot(pts[i] - pts[i - 2], pts[i + 1] - pts[i - 1]); return L; }
+function along(pts, q) {
+  let left = plen(pts) * clamp(q);
+  for (let i = 2; i < pts.length; i += 2) {
+    const dx = pts[i] - pts[i - 2], dy = pts[i + 1] - pts[i - 1], d = Math.hypot(dx, dy);
+    if (d >= left) return [pts[i - 2] + dx * (d ? left / d : 0), pts[i - 1] + dy * (d ? left / d : 0)];
+    left -= d;
+  }
+  return [pts[pts.length - 2], pts[pts.length - 1]];
+}
+function rrPts(x, y, w, h, r) {                          // rounded rectangle as a polyline, for draw-on strokes
+  const o = [x + r, y, x + w - r, y];
+  const corner = (cx, cy, a0) => { for (let i = 1; i <= 6; i++) { const a = a0 + (Math.PI / 2) * i / 6; o.push(cx + Math.cos(a) * r, cy + Math.sin(a) * r); } };
+  corner(x + w - r, y + r, -Math.PI / 2); o.push(x + w, y + h - r); corner(x + w - r, y + h - r, 0);
+  o.push(x + r, y + h); corner(x + r, y + h - r, Math.PI / 2); o.push(x, y + r); corner(x + r, y + r, Math.PI); return o;
+}
+function room(ctx, R, p, r = 10) { ink.poly(ctx, rrPts(R.x, R.y, R.w, R.h, r), p); }
+function cross(ctx, x, y, r, color, lw, sc = 1) {
+  if (sc <= 0) return; ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-r, -r); ctx.lineTo(r, r); ctx.moveTo(r, -r); ctx.lineTo(-r, r); ctx.stroke(); ctx.restore();
+}
+function tick(ctx, x, y, r, color, lw, sc = 1) {
+  if (sc <= 0) return; ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(-r, 0); ctx.lineTo(-r * .3, r * .7); ctx.lineTo(r, -r * .7); ctx.stroke(); ctx.restore();
+}
+function stamp(ctx, T, str, x, y, color, a = 1, size = 13) {  // a boxed label on a plate, so it stays readable over lines
+  if (a <= 0) return;
+  ctx.save(); ctx.globalAlpha *= a; ctx.font = Film.font(size, MONO, 700); ctx.letterSpacing = `${size * .14}px`;
+  const w = ctx.measureText(str).width + size * 1.1, h = size * 1.9;
+  ctx.fillStyle = T.panel; ctx.strokeStyle = color; ctx.lineWidth = Math.max(1, size * .11);
+  ctx.beginPath(); ctx.roundRect(x, y - h / 2, w, h, size * .35); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = color; ctx.textBaseline = 'middle'; ctx.fillText(str, x + size * .5, y + size * .06); ctx.restore();
+}
+function laptop(ctx, T, x, y, lw) {
+  ctx.save(); ctx.strokeStyle = T.ink; ctx.fillStyle = T.panel; ctx.lineWidth = lw; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.roundRect(x - 28, y - 24, 56, 36, 4); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x - 38, y + 18); ctx.lineTo(x - 32, y + 12); ctx.lineTo(x + 32, y + 12); ctx.lineTo(x + 38, y + 18); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.globalAlpha *= .45; ctx.beginPath(); ctx.moveTo(x - 18, y - 12); ctx.lineTo(x + 6, y - 12); ctx.moveTo(x - 18, y - 3); ctx.lineTo(x + 16, y - 3); ctx.stroke(); ctx.restore();
+}
+function keyIcon(ctx, x, y, k, color, lw) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(k, k); ctx.strokeStyle = color; ctx.lineWidth = lw / k; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(-12, 0, 8, 0, TAU); ctx.moveTo(-4, 0); ctx.lineTo(18, 0); ctx.moveTo(10, 0); ctx.lineTo(10, 7); ctx.moveTo(16, 0); ctx.lineTo(16, 6); ctx.stroke(); ctx.restore();
+}
+
+// ---------------------------------------------------------------- the world
+function world(ctx, s, L, k) {
+  const T = s.T, lw = 2.4 / Math.sqrt(k), gb = s.shot.b0 + s.beat;   // gb: film beat, for idle motion
+  const panel2 = mix(T.panel, T.ink, .035);
+  ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
+
+  // --- the internet, above
+  if (L.net > 0) {
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw;
+    ink.poly(ctx, ink.arc(NET.cx, NET.cy, NET.r, Math.PI / 2 + .85, Math.PI / 2 - .85), L.net);
+    ctx.save(); ctx.globalAlpha = .3 * L.net; ink.poly(ctx, ink.arc(NET.cx, NET.cy, NET.r - 44, Math.PI / 2 + .8, Math.PI / 2 - .8), L.net); ctx.restore();
+    ctx.fillStyle = T.ink;
+    for (let i = 0; i < 9; i++) {                        // traffic drifting along the horizon
+      const a = Math.PI / 2 + (((i * .618 + gb * .012 * (1 + (i % 3))) % 1) * 1.5 - .75);
+      ctx.globalAlpha = L.net * (.25 + .5 * ((i * 7) % 5) / 5);
+      ctx.beginPath(); ctx.arc(NET.cx + Math.cos(a) * (NET.r - 22), NET.cy + Math.sin(a) * (NET.r - 22), 2.5, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    txt(ctx, 'INTERNET', 1300, 126, 14, T.muted, { a: L.net, align: 'center', track: 3 });
+  }
+
+  // --- the Mullvad tunnel: the one tube through the top wall
+  if (L.tunnel > 0) {
+    const y1 = lerp(BX.y, arcY(TUNX), L.tunnel);
+    ctx.fillStyle = T.panel; ctx.fillRect(TUNX - 22, y1, 44, BX.y - y1 + 2);
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw;
+    ctx.beginPath(); ctx.moveTo(TUNX - 22, BX.y); ctx.lineTo(TUNX - 22, y1); ctx.moveTo(TUNX + 22, BX.y); ctx.lineTo(TUNX + 22, y1); ctx.stroke();
+    if (L.flow > 0) {
+      ctx.strokeStyle = T.ok; ctx.lineWidth = lw * 1.1;
+      for (let i = 0; i < 5; i++) {
+        const q = ((i / 5 + gb * .22) % 1 + 1) % 1, y = BX.y - q * (BX.y - arcY(TUNX));
+        ctx.globalAlpha = L.flow * Math.sin(Math.PI * q) * .9;
+        ctx.beginPath(); ctx.moveTo(TUNX - 10, y + 7); ctx.lineTo(TUNX, y - 3); ctx.lineTo(TUNX + 10, y + 7); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    txt(ctx, 'MULLVAD', TUNX + 36, 256, 14, T.ink, { a: L.tunnel, weight: 700, track: 2.5 });
+    txt(ctx, 'WG0-MULLVAD', TUNX + 36, 276, 11, T.muted, { a: L.tunnel });
+  }
+
+  // --- the machine
+  if (L.box > 0) {
+    ctx.save(); ctx.globalAlpha = Math.min(1, L.box * 2); ctx.fillStyle = panel2; ctx.beginPath(); ctx.roundRect(BX.x, BX.y, BX.w, BX.h, BX.r); ctx.fill(); ctx.restore();
+    if (L.hatchA > 0) { ctx.save(); ctx.globalAlpha = L.hatchA; ctx.strokeStyle = T.ink; ctx.lineWidth = lw * .5; ink.hatch(ctx, c => c.roundRect(BX.x, BX.y, BX.w, BX.h, BX.r), { gap: 13, p: L.hatchP, box: [BX.x, BX.y, BX.x + BX.w, BX.y + BX.h] }); ctx.restore(); }
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw * 1.5; room(ctx, BX, L.box, BX.r);
+    txt(ctx, 'OMARCHY-SER5', BX.x + 8, BX.y - 18, 13, T.muted, { a: L.box * (1 - L.wall * .0), track: 2.5 });
+  }
+  // the lockdown wall: nothing leaves through the top except what Mullvad accepts
+  if (L.wall > 0) {
+    const x0 = BX.x + BX.r, x1 = BX.x + BX.w - BX.r, xe = lerp(x0, x1, L.wall), g = 22 * L.gate;
+    ctx.save(); ctx.strokeStyle = T.accent; ctx.lineWidth = lw * 3.2;
+    const segs = [[x0, GATEX - g], [GATEX + g, TUNX - 22], [TUNX + 22, x1]];
+    for (const [a, b] of segs) { const e = Math.min(b, xe); if (e > a) { ctx.beginPath(); ctx.moveTo(a, BX.y); ctx.lineTo(e, BX.y); ctx.stroke(); } }
+    ctx.lineWidth = lw * .8; ctx.globalAlpha = .55; ctx.beginPath();
+    for (let x = x0 + 6; x < xe; x += 15) { if (Math.abs(x - TUNX) < 28 || (g > 1 && Math.abs(x - GATEX) < g + 6)) continue; ctx.moveTo(x, BX.y - 4); ctx.lineTo(x + 8, BX.y - 13); }
+    ctx.stroke(); ctx.restore();
+    txt(ctx, 'LOCKDOWN', BX.x + BX.w - 6, BX.y - 18, 13, T.accent, { a: L.wall, align: 'right', weight: 700, track: 2.5 });
+    if (L.gate > 0) {
+      ctx.strokeStyle = T.ok; ctx.lineWidth = lw * 1.4;
+      for (const sx of [-1, 1]) { ctx.beginPath(); ctx.moveTo(GATEX + sx * g, BX.y - 9); ctx.lineTo(GATEX + sx * g, BX.y + 9); ctx.stroke(); }
+      stamp(ctx, T, 'MARK 0x80000', GATEX + 34, BX.y - 34, T.ok, clamp(L.gate), 12);
+    }
+  }
+
+  // --- doors on the left wall
+  const door = (y, half, open, sealed, label, ly) => {
+    if (open <= 0) return;
+    const h = half * clamp(open);
+    ctx.strokeStyle = panel2; ctx.lineWidth = lw * 2.6; ctx.beginPath(); ctx.moveTo(BX.x, y - h); ctx.lineTo(BX.x, y + h); ctx.stroke();
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw * 1.3;
+    for (const sy of [-1, 1]) { ctx.beginPath(); ctx.moveTo(BX.x - 9, y + sy * h); ctx.lineTo(BX.x + 9, y + sy * h); ctx.stroke(); }
+    if (sealed > 0) {
+      ctx.save(); ctx.globalAlpha = clamp(sealed); ctx.fillStyle = T.ink; ctx.fillRect(BX.x - 5, lerp(y - h, y - h, 1), 10, 2 * h * ease.outCubic(clamp(sealed))); ctx.restore();
+      cross(ctx, BX.x - 30, y, 7, T.accent, lw * 1.5, ease.outBack(clamp(sealed * 1.6 - .6)));
+    }
+    txt(ctx, label, BX.x - 12, ly, 14, sealed > .5 ? T.muted : T.ink, { a: clamp(open), align: 'right', weight: 700, track: 1 });
+  };
+  door(P22, 16, L.p22, L.p22x, ':22', P22 - 30);
+  door(P2222, 20, L.p2222, 0, ':2222', P2222 + 38);
+
+  // --- the Mac on the LAN and its link
+  if (L.mac > 0) {
+    ctx.save(); ctx.globalAlpha = L.mac; laptop(ctx, T, MAC[0], MAC[1], lw);
+    txt(ctx, 'MAC', MAC[0], MAC[1] + 40, 13, T.muted, { align: 'center', track: 2.5 }); ctx.restore();
+    if (L.link > 0) {
+      const ly = lerp(P22, LINKY, L.linkTo), pts = [MAC[0] + 42, LINKY, 962, LINKY, 962, ly, BX.x, ly];
+      ctx.strokeStyle = T.ink; ctx.lineWidth = lw; ink.poly(ctx, pts, L.link);
+      if (L.link >= 1) { const [dx, dy] = along(pts, ((gb * .35) % 1 + 1) % 1); ctx.fillStyle = T.ink; ctx.beginPath(); ctx.arc(dx, dy, 3.6, 0, TAU); ctx.fill(); }
+    }
+  }
+  if (L.router > 0) {
+    const [x, y] = ROUTER; ctx.save(); ctx.globalAlpha = L.router; ctx.strokeStyle = T.ink; ctx.fillStyle = T.panel; ctx.lineWidth = lw;
+    ctx.beginPath(); ctx.roundRect(x - 28, y - 12, 56, 24, 4); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x - 16, y - 12); ctx.lineTo(x - 22, y - 30); ctx.moveTo(x + 16, y - 12); ctx.lineTo(x + 22, y - 30); ctx.stroke();
+    ctx.fillStyle = T.ink; for (let i = 0; i < 3; i++) { ctx.globalAlpha = L.router * (Math.floor(gb * 2 + i) % 3 ? .35 : 1); ctx.fillRect(x - 14 + i * 11, y - 2, 5, 4); }
+    ctx.restore();
+    txt(ctx, 'LAN · 192.168.1.1', x, y + 32, 12, T.muted, { a: L.router, align: 'center', track: .6 });
+  }
+
+  // --- remote access: a Mac anywhere, the tailnet link, tailscaled's own packets
+  if (L.rmac > 0) {
+    ctx.save(); ctx.globalAlpha = L.rmac; laptop(ctx, T, RMAC[0], RMAC[1], lw);
+    txt(ctx, 'MAC · ANYWHERE', RMAC[0] - 38, RMAC[1] - 44, 12, T.muted, { track: 1.5 }); ctx.restore();
+  }
+  if (L.tlink > 0) {
+    const pts = [RMAC[0] + 42, RMAC[1], 978, RMAC[1], 978, TSY, BX.x, TSY], broken = L.tbroken;
+    const col = mix(T.ok, T.accent, clamp(broken * 2));
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = lw * 1.15; ctx.setLineDash([9 / Math.sqrt(k), 7 / Math.sqrt(k)]);
+    if (broken > .02) {
+      const cut = .5, gap = .11 * clamp(broken * 1.5), flick = broken > .5 ? (Math.floor(gb * 4) % 2 ? .45 : 1) : 1;
+      ctx.globalAlpha = flick; ink.poly(ctx, pts, Math.min(L.tlink, cut - gap));
+      const [gx, gy] = along(pts, cut + gap), rest = [gx, gy]; let acc = 0, tot = plen(pts), started = false;
+      for (let i = 2; i < pts.length; i += 2) { acc += Math.hypot(pts[i] - pts[i - 2], pts[i + 1] - pts[i - 1]); if (acc / tot > cut + gap) rest.push(pts[i], pts[i + 1]); }
+      ink.poly(ctx, rest, 1); ctx.setLineDash([]);
+      const [mx, my] = along(pts, cut); ctx.globalAlpha = 1; cross(ctx, mx, my, 8, T.accent, lw * 1.6, ease.outBack(clamp(broken * 2 - .6)));
+    } else ink.poly(ctx, pts, L.tlink);
+    ctx.restore();
+    txt(ctx, 'TAILNET', 966, 345, 12, col, { a: L.tlink, align: 'right', track: 2, weight: 700 });
+  }
+  if (L.tsd > 0) {
+    const [x, y] = TSD; ctx.save(); ctx.globalAlpha = L.tsd; ctx.strokeStyle = T.ink; ctx.fillStyle = T.panel; ctx.lineWidth = lw;
+    ctx.beginPath(); ctx.roundRect(x - 66, y - 17, 132, 34, 8); ctx.fill(); ctx.stroke(); ctx.restore();
+    txt(ctx, 'TAILSCALED', x, y + 1, 12, T.ink, { a: L.tsd, align: 'center', track: 1.5, weight: 700 });
+  }
+  if (L.tpk > 0) {                                        // tailscaled's underlay packets, heading for the internet
+    const pass = clamp(L.gate * 1.5 - .5), top = lerp(BX.y + 7, arcY(GATEX) + 6, pass), y0 = TSD[1] - 20;
+    for (let i = 0; i < 4; i++) {
+      const q = ((gb * (pass > .5 ? .45 : .6) + i / 4) % 1 + 1) % 1, y = lerp(y0, top, Math.min(1, q / .8)), col = pass > .5 ? T.ok : T.ink;
+      ctx.save(); ctx.globalAlpha = L.tpk * (q < .8 ? 1 : pass > .5 ? 1 - (q - .8) / .2 : 1);
+      if (pass <= .5 && q >= .8) { cross(ctx, GATEX + (i % 2 ? 9 : -9), BX.y + 9, 6, T.accent, lw * 1.4, 1 + (q - .8) * 2.5); ctx.globalAlpha *= 1 - (q - .8) / .2; }
+      else { ctx.fillStyle = col; ctx.fillRect(GATEX - 5, y - 5, 10, 10); if (L.gate > .3) { ctx.strokeStyle = T.ok; ctx.lineWidth = lw * .8; ctx.beginPath(); ctx.moveTo(GATEX + 5, y); ctx.lineTo(GATEX + 13, y); ctx.lineTo(GATEX + 13, y - 7); ctx.stroke(); } }
+      ctx.restore();
+    }
+  }
+  if (L.wdog > 0) {                                       // the watchdog timer
+    const x = 1275, y = 380, a = gb * TAU / 8;
+    ctx.save(); ctx.globalAlpha = L.wdog; ctx.strokeStyle = T.ink; ctx.lineWidth = lw; ctx.fillStyle = T.panel;
+    ctx.beginPath(); ctx.arc(x, y, 15, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.sin(a) * 10, y - Math.cos(a) * 10); ctx.stroke(); ctx.restore();
+    txt(ctx, 'WATCHDOG 2 MIN', x + 24, y + 1, 10.5, T.muted, { a: L.wdog, track: .6 });
+  }
+
+  // --- laurent's room
+  if (L.lroom > 0) {
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw; room(ctx, LR, L.lroom);
+    txt(ctx, 'LAURENT · WHEEL', LR.x + 2, LR.y - 11, 12, T.muted, { a: L.lroom, track: 2 });
+    const kx = LR.x + LR.w / 2, ky = LR.y + LR.h / 2;
+    ctx.save(); ctx.globalAlpha = clamp(L.lroom * 2 - 1) * (1 - .6 * (L.lhide || 0)); keyIcon(ctx, kx, ky - 8, 1.9, T.ink, lw * 1.5);
+    txt(ctx, 'SUDO, WITH PASSWORD', kx, ky + 38, 11, T.muted, { align: 'center', track: 1 }); ctx.restore();
+    if (L.lhide > 0) {
+      ctx.save(); ctx.strokeStyle = T.accent; ctx.lineWidth = lw * .6; ctx.globalAlpha = .7;
+      ink.hatch(ctx, c => c.roundRect(LR.x, LR.y, LR.w, LR.h, 10), { gap: 11, p: L.lhide, box: [LR.x, LR.y, LR.x + LR.w, LR.y + LR.h] }); ctx.restore();
+    }
+  }
+  // --- services that are switched off
+  if (L.svc > 0) {
+    ['AVAHI', 'CUPS', 'BLUETOOTH', 'DOCKER'].forEach((name, i) => {
+      const x = LG.x + (i % 2) * 136, y = LG.y + 18 + Math.floor(i / 2) * 62, off = clamp(L.svcOff * 4 - i);
+      ctx.save(); ctx.globalAlpha = L.svc * lerp(1, .55, off); ctx.strokeStyle = T.ink; ctx.lineWidth = lw * .9;
+      ctx.beginPath(); ctx.roundRect(x, y, 124, 44, 8); ctx.stroke();
+      txt(ctx, name, x + 62, y + 23, 12, T.ink, { align: 'center', track: 1.5 }); ctx.restore();
+      if (off > 0) { ctx.save(); ctx.globalAlpha = L.svc; ctx.strokeStyle = T.accent; ctx.lineWidth = lw * .9; ctx.beginPath(); ctx.moveTo(x + 8, y + 23); ctx.lineTo(x + 8 + 108 * ease.outCubic(off), y + 23); ctx.stroke(); ctx.restore(); }
+    });
+  }
+  // --- the notification log: outside the agent's room
+  if (L.log > 0) {
+    ctx.save(); ctx.globalAlpha = L.log; ctx.fillStyle = T.panel; ctx.beginPath(); ctx.roundRect(LG.x, LG.y, LG.w, LG.h, 8); ctx.fill(); ctx.restore();
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw; room(ctx, LG, L.log, 8);
+    txt(ctx, 'AGENT-NOTIFY.LOG', LG.x + 10, LG.y + 15, 8.5, T.ink, { a: L.log, weight: 700, track: .8 });
+    txt(ctx, 'ROOT:WHEEL 0750', LG.x + LG.w - 10, LG.y + 15, 7.5, T.muted, { a: L.log, align: 'right', track: .5 });
+    ctx.save(); ctx.globalAlpha = .4 * L.log; ctx.strokeStyle = T.ink; ctx.lineWidth = lw * .5; ctx.beginPath(); ctx.moveTo(LG.x + 8, LG.y + 28); ctx.lineTo(LG.x + LG.w - 8, LG.y + 28); ctx.stroke(); ctx.restore();
+    ctx.save(); ctx.font = Film.font(8.2, MONO, 500); ctx.letterSpacing = '0px'; const cw = ctx.measureText('0').width; ctx.restore();
+    LOGLINES.forEach(([ts, rest], i) => {
+      const p = clamp(L.lines - i); if (p <= 0) return;
+      const n = Math.ceil((ts.length + rest.length) * p), y = LG.y + 50 + i * 30;
+      txt(ctx, ts.slice(0, n), LG.x + 10, y, 8.2, T.muted, { track: 0 });
+      if (n > ts.length) {
+        const shown = rest.slice(0, n - ts.length);
+        txt(ctx, shown.slice(0, 4), LG.x + 10 + ts.length * cw, y, 8.2, T.accent, { track: 0, weight: 700 });
+        txt(ctx, shown.slice(4), LG.x + 10 + (ts.length + 4) * cw, y, 8.2, T.ink, { track: 0 });
+      }
+      if (p < 1) { ctx.fillStyle = T.ink; ctx.fillRect(LG.x + 11 + n * cw, y - 5, cw * .8, 10); }
+    });
+  }
+
+  // --- the agent's room: a second, dashed wall is the sandbox
+  if (L.aroom > 0) {
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw; room(ctx, AR, L.aroom);
+    txt(ctx, 'AGENT · UID 1100', AR.x + 2, AR.y - 11, 12, T.muted, { a: L.aroom, track: 2 });
+    if (L.sandbox > 0) {
+      ctx.save(); ctx.strokeStyle = T.accent; ctx.lineWidth = lw * .9; ctx.globalAlpha = .85; ctx.setLineDash([7, 6]); ctx.lineDashOffset = -gb * 3;
+      ink.poly(ctx, rrPts(AR.x + 8, AR.y + 8, AR.w - 16, AR.h - 16, 6), L.sandbox); ctx.restore();
+    }
+  }
+  if (L.disp > 0) {                                       // the virtual display
+    ctx.save(); ctx.globalAlpha = L.disp; ctx.fillStyle = mix(T.panel, T.bg, .6); ctx.fillRect(DS.x, DS.y, DS.w, DS.h);
+    ctx.strokeStyle = T.ink; ctx.lineWidth = lw; ctx.setLineDash([6, 5]); ctx.strokeRect(DS.x, DS.y, DS.w, DS.h); ctx.restore();
+    txt(ctx, 'VIRTUAL DISPLAY · 1920×1080', DS.x, DS.y + DS.h + 15, 9.5, T.muted, { a: L.disp, track: .8 });
+    if (L.browser > 0) {
+      const b = Math.max(0, L.browser), bw = (DS.w - 30) * lerp(.8, 1, b), bh = (DS.h - 26) * lerp(.8, 1, b), bx = DS.x + DS.w / 2 - bw / 2, by = DS.y + DS.h / 2 - bh / 2;
+      ctx.save(); ctx.globalAlpha = clamp(b * 1.5); ctx.fillStyle = T.panel; ctx.strokeStyle = T.ink; ctx.lineWidth = lw * .8;
+      ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 5); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(bx, by + 15); ctx.lineTo(bx + bw, by + 15); ctx.stroke();
+      ctx.fillStyle = T.ink; for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(bx + 9 + i * 8, by + 7.5, 2, 0, TAU); ctx.fill(); }
+      txt(ctx, 'example.org', bx + 40, by + 8, 7, T.muted, { track: 0 });
+      ctx.globalAlpha *= .5; ctx.lineWidth = lw * .9; ctx.beginPath();
+      [[.5, 0], [.8, 1], [.65, 2], [.4, 3]].forEach(([wd, r]) => { ctx.moveTo(bx + 12, by + 30 + r * 12); ctx.lineTo(bx + 12 + (bw - 24) * wd, by + 30 + r * 12); }); ctx.stroke(); ctx.restore();
+      const px = bx + bw * (.5 + .32 * Math.sin(gb * .45)), py = by + bh * (.6 + .22 * Math.sin(gb * .7 + 1));   // the synthetic pointer
+      ctx.save(); ctx.globalAlpha = clamp(b * 2 - 1); fx.ring(ctx, px, py, 3, 16, ((gb * .5) % 1 + 1) % 1, { color: T.accent, width: lw });
+      ctx.fillStyle = T.accent; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + 9, py + 4); ctx.lineTo(px + 4, py + 9); ctx.closePath(); ctx.fill(); ctx.restore();
+    }
+    if (L.grim > 0 && L.grim < 1) { ctx.save(); ctx.globalAlpha = (1 - L.grim) * .8; ctx.fillStyle = T.ink; ctx.fillRect(DS.x, DS.y, DS.w, DS.h); ctx.restore(); }
+  }
+  if (L.limits > 0) {                                     // resource limits on the slice
+    [['MEM', '60%'], ['CPU', '800%'], ['TASKS', '4096']].forEach(([name, cap], i) => {
+      const y = LM.y + i * 24, x = LM.x + 46, w = 70, capX = x + w * .8;
+      const idle = .22 + .14 * Math.sin(gb * .9 + i * 2.1), v = L.load ? L.load[i] : idle, at = v >= .795;
+      ctx.save(); ctx.globalAlpha = L.limits;
+      txt(ctx, name, LM.x, y, 9.5, T.muted, { track: .8 });
+      ctx.fillStyle = alpha(T.ink, .18); ctx.fillRect(x, y - 4, w, 8);
+      ctx.fillStyle = at ? T.accent : T.ink; ctx.fillRect(x, y - 4, w * Math.min(v, .8), 8);
+      ctx.strokeStyle = T.accent; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(capX, y - 8); ctx.lineTo(capX, y + 8); ctx.stroke();
+      txt(ctx, cap, x + w + 8, y, 9.5, at ? T.accent : T.ink, { track: 0, weight: 700 }); ctx.restore();
+    });
+  }
+
+  // --- status badges under the box
+  if (L.snap > 0) {
+    ctx.save(); ctx.globalAlpha = clamp(L.snap); ctx.strokeStyle = T.ink; ctx.fillStyle = T.panel; ctx.lineWidth = lw * .9;
+    for (let i = 2; i >= 0; i--) { ctx.beginPath(); ctx.rect(BX.x + 6 + i * 5, 862 - i * 5, 22, 16); ctx.fill(); ctx.stroke(); } ctx.restore();
+    txt(ctx, 'BASELINE SNAPSHOT', BX.x + 48, 866, 12, T.muted, { a: clamp(L.snap), track: 1.5 });
+  }
+  if (L.selfstart > 0) {                                  // no disk passphrase: a power symbol, not a padlock
+    const x = BX.x + BX.w - 16, y = 866, sc = ease.outBack(clamp(L.selfstart));
+    ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc); ctx.strokeStyle = T.ink; ctx.lineWidth = lw * 1.1; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(0, 0, 9, -Math.PI / 2 + .7, TAU - Math.PI / 2 - .7); ctx.stroke(); ctx.beginPath(); ctx.moveTo(0, -12); ctx.lineTo(0, -2); ctx.stroke(); ctx.restore();
+    txt(ctx, 'STARTS BY ITSELF', x - 22, y, 12, T.muted, { a: clamp(L.selfstart), align: 'right', track: 1.5 });
+  }
+
+  // --- preflight: a scan line and what it finds
+  if (L.scan > 0 && L.scan < 1) {
+    const y = lerp(BX.y - 10, BX.y + BX.h + 10, L.scan);
+    ctx.save(); ctx.strokeStyle = T.ok; ctx.lineWidth = lw * 1.2; ctx.beginPath(); ctx.moveTo(BX.x - 26, y); ctx.lineTo(BX.x + BX.w + 26, y); ctx.stroke();
+    ctx.globalAlpha = .12; ctx.fillStyle = T.ok; ctx.fillRect(BX.x - 26, y - 46, BX.w + 52, 46); ctx.restore();
+  }
+  for (const [str, x, y, p] of L.tags) stamp(ctx, T, str, x, y - (1 - ease.outBack(clamp(p))) * -8, T.ok, clamp(p * 1.5), 12);
+
+  // --- shot 2: an agent with nothing around it reaches everything
+  for (const [i, p] of L.reach) {
+    const [x, y, label, lx, ly, al] = REACH[i]; if (p <= 0) continue;
+    ctx.save(); ctx.strokeStyle = T.accent; ctx.lineWidth = lw * 1.1; ctx.setLineDash([7, 6]); ctx.lineDashOffset = -gb * 6;
+    ink.poly(ctx, [L.ax, L.ay, x, y], ease.outCubic(p)); ctx.restore();
+    if (p > .8) { const q = clamp((p - .8) / .2); ctx.fillStyle = T.accent; ctx.beginPath(); ctx.arc(x, y, 5 * ease.outBack(q), 0, TAU); ctx.fill(); txt(ctx, label, lx, ly, 13, T.accent, { a: q, align: al, weight: 700, track: 2 }); fx.ring(ctx, x, y, 6, 30, ((gb * .5) % 1 + 1) % 1, { color: T.accent, width: lw }); }
+  }
+
+  // --- probes
+  for (const { def, p } of L.probes) {
+    if (p <= 0) continue;
+    const col = def.ok ? T.ok : T.accent, go = ease.outCubic(clamp(p / .6)) * def.stop, [hx, hy] = along(def.pts, def.stop), q = clamp((p - .6) / .4);
+    if (def.tag) stamp(ctx, T, def.tag[0], def.tag[1] - 26, def.tag[2], T.ink, clamp(p * 4), 12);
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = lw * 1.25; ctx.setLineDash([7, 6]); if (def.ok) ctx.lineDashOffset = -gb * 6;
+    ink.poly(ctx, def.pts, go / 1); ctx.restore();
+    const [ex, ey] = along(def.pts, go); ctx.fillStyle = col; ctx.beginPath(); ctx.arc(ex, ey, 4.5, 0, TAU); ctx.fill();
+    if (p > .6) {
+      for (let j = 0; j < 2; j++) fx.ring(ctx, hx, hy, 8, 46 + j * 22, clamp(q * 1.6 - j * .25), { color: col, width: lw * 1.5 });
+      const sc = lerp(1.7, 1, spring((p - .6) * 2.2, .45, 16));
+      if (def.ok) tick(ctx, hx, hy, 10, col, lw * 2, sc); else cross(ctx, hx, hy, 10, col, lw * 2, sc);
+      stamp(ctx, T, def.stamp, hx + def.so[0], hy + def.so[1], col, clamp(q * 5), 13);
+    }
+  }
+
+  // --- tokens at the door (keys shot)
+  for (const tk of L.tokens) {
+    if (tk.a <= 0) continue; ctx.save(); ctx.globalAlpha = tk.a;
+    if (tk.kind === 'key') { keyIcon(ctx, tk.x, tk.y - 16, .9, T.ok, lw * 1.5); txt(ctx, 'KEY', tk.x, tk.y - 34, 9, T.ok, { align: 'center', weight: 700, track: 1 }); }
+    else { txt(ctx, '••••', tk.x, tk.y - 16, 13, T.accent, { align: 'center', weight: 700, track: 1 }); txt(ctx, 'PASSWORD', tk.x, tk.y - 34, 9, T.accent, { align: 'center', weight: 700, track: 1 }); }
+    ctx.restore();
+    if (tk.hit > 0) { fx.ring(ctx, BX.x, LINKY, 6, 40, tk.hit, { color: tk.kind === 'key' ? T.ok : T.accent, width: lw * 1.5 }); if (tk.kind !== 'key') cross(ctx, BX.x - 2, LINKY - 2, 8, T.accent, lw * 1.8, lerp(1.6, 1, spring(tk.hit * .6, .45, 16))); else tick(ctx, BX.x + 26, LINKY - 18, 7, T.ok, lw * 1.8, ease.outBack(clamp(tk.hit * 2))); }
+  }
+
+  // --- the agent
+  if (L.agent > 0) {
+    const x = L.ax + (L.lean ? L.lean[0] : 0), y = L.ay + (L.lean ? L.lean[1] : 0), sc = L.agent;
+    fx.ring(ctx, x, y, 30, 66, ((gb * .5) % 1 + 1) % 1, { color: T.accent, width: lw });
+    ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc); ctx.fillStyle = mix(T.panel, T.accent, .2); ctx.strokeStyle = T.accent; ctx.lineWidth = lw * 1.4;
+    ctx.beginPath(); ctx.roundRect(-27, -27, 54, 54, 12); ctx.fill(); ctx.stroke();
+    ctx.lineWidth = lw * 1.8; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-13, -9); ctx.lineTo(-3, 0); ctx.lineTo(-13, 9); ctx.stroke();
+    if ((Math.floor(gb * 2) % 2 + 2) % 2 === 0) { ctx.beginPath(); ctx.moveTo(3, 10); ctx.lineTo(15, 10); ctx.stroke(); }
+    ctx.restore();
+    txt(ctx, 'AGENT', x, y + 44, 11, T.accent, { a: clamp(sc) * (L.aroom > .5 ? 0 : 1), align: 'center', weight: 700, track: 2 });
+  }
+}
+
+// ---------------------------------------------------------------- one shot: tiles, camera, world, terminal
+let BASE = {};
+function probe(L, s, name, hitB, lean = true) {
+  const def = PROBE[name], p = s.seg(hitB - 1.5, hitB + 1);
+  L.probes.push({ def, p });
+  if (lean && p > 0) {
+    const [tx, ty] = along(def.pts, .1), d = Math.hypot(tx - HOME[0], ty - HOME[1]) || 1, ux = (tx - HOME[0]) / d, uy = (ty - HOME[1]) / d;
+    const reachOut = 14 * ease.outCubic(clamp(p / .5)) * (1 - ease.outCubic(clamp((p - .6) / .2))), recoil = def.ok ? 0 : 9 * Math.sin(Math.PI * clamp((p - .6) / .3));
+    L.lean = [ux * (reachOut - recoil), uy * (reachOut - recoil)];
+    if (!def.ok) { const q = clamp((p - .6) / .25); L.shake = q > 0 && q < 1 ? Math.sin(q * 38) * 5 * (1 - q) : 0; }
+  }
+}
+function drawShot(ctx, s, f) {
+  const def = s.shot, T = s.T, B = BASE[def.id], L = { ...B, probes: [], reach: [], tags: [], tokens: [], shake: 0 };
+  for (const [key, [to, b0 = 0, b1 = b0, ez = 'inOutCubic']] of Object.entries(def.tw || {})) {
+    const p = b1 > b0 ? ease[ez](s.seg(b0, b1)) : (s.beat >= b0 ? 1 : 0);
+    L[key] = lerp(B[key], to, p);
+  }
+  if (def.live) def.live(L, s);
+  // camera: glide from the previous shot's framing, then keep drifting in
+  const prev = f.shots[def.i - 1], c0 = CAM[(prev && prev.cam) || def.cam], c1 = CAM[def.cam];
+  const cp = ease.inOutCubic(s.seg(0, def.camBeats ?? 2.5)), gb = def.b0 + s.beat;
+  const cx = lerp(c0[0], c1[0], cp) + 3 * Math.sin(gb * .21), cy = lerp(c0[1], c1[1], cp) + 2 * Math.cos(gb * .17);
+  const k = c0[2] * (c1[2] / c0[2]) ** cp * (1 + .018 * s.p);
+
+  // tiles
+  const tl = L.tiles;
+  const panel = (R, a) => { if (a <= 0) return; const sc = lerp(.94, 1, a); ctx.save(); ctx.globalAlpha = clamp(a); ctx.translate(R.x + R.w / 2, R.y + R.h / 2); ctx.scale(sc, sc); ctx.fillStyle = T.panel; ctx.beginPath(); ctx.roundRect(-R.w / 2, -R.h / 2, R.w, R.h, 16); ctx.fill(); ctx.restore(); };
+  panel(TL, tl); panel(TR, tl);
+  ctx.save(); ctx.beginPath(); ctx.roundRect(TR.x, TR.y, TR.w, TR.h, 16); ctx.clip();
+  const step = 48, ox = ((-cx * .4 * k) % step + step) % step, oy = ((-cy * .4 * k) % step + step) % step;   // far layer: a dot grid at 40% of the camera's speed
+  ctx.fillStyle = alpha(T.ink, .1);
+  for (let x = TR.x + ox; x < TR.x + TR.w; x += step) for (let y = TR.y + oy; y < TR.y + TR.h; y += step) ctx.fillRect(x - 1, y - 1, 2, 2);
+  ctx.translate(PC[0] + L.shake, PC[1]); ctx.scale(k, k); ctx.translate(-cx, -cy);
+  world(ctx, s, L, k);
+  ctx.restore();
+  if (tl > 0) {
+    ctx.save(); ctx.globalAlpha = clamp(tl); ctx.lineWidth = 2;
+    ctx.strokeStyle = alpha(T.muted, .45); ctx.beginPath(); ctx.roundRect(TL.x, TL.y, TL.w, TL.h, 16); ctx.stroke();
+    ctx.strokeStyle = alpha(T.ink, .7); ctx.beginPath(); ctx.roundRect(TR.x, TR.y, TR.w, TR.h, 16); ctx.stroke(); ctx.restore();
+    if (def.head) txt(ctx, def.head, TL.x + 44, TL.y + 42, 14, T.muted, { a: clamp(tl) * s.seg(0, .6), track: 1.2 });
+    if (def.term) terminal(ctx, s, T, def.term, clamp(tl));
+  }
+}
+const WHERE = { mac: 'ON THE MAC', ser5: 'ON THE SER5, AS LAURENT', agent: 'ON THE SER5, AS AGENT' };
+const typeBeats = term => Math.min(2.5, term.cmd.length * .07);
+function terminal(ctx, s, T, term, a) {
+  const x = TL.x + 44, y = TL.y + TL.h - 76, size = 18, b0 = term.b ?? .5, p = s.seg(b0, b0 + typeBeats(term));
+  ctx.save(); ctx.globalAlpha = a * s.seg(0, .5);
+  ctx.strokeStyle = alpha(T.muted, .4); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, y - 54); ctx.lineTo(TL.x + TL.w - 44, y - 54); ctx.stroke();
+  txt(ctx, WHERE[term.who], x, y - 30, 12, T.muted, { track: 2.4 });
+  ctx.font = Film.font(size, MONO, 500); ctx.letterSpacing = '0px'; const cw = ctx.measureText('0').width;
+  const prompt = `${term.who} $ `, shown = term.cmd.slice(0, Math.ceil(term.cmd.length * p));
+  txt(ctx, prompt, x, y, size, term.who === 'agent' ? T.accent : T.muted, { track: 0, weight: 700 });
+  txt(ctx, shown, x + prompt.length * cw, y, size, T.ink, { track: 0 });
+  if (p < 1 || (Math.floor((s.shot.b0 + s.beat) * 2) % 2 + 2) % 2 === 0) { ctx.fillStyle = alpha(T.ink, .85); ctx.fillRect(x + (prompt.length + shown.length) * cw + 2, y - size * .6, cw * .85, size * 1.15); }
+  if (term.out) txt(ctx, term.out, x, y + 30, 15, term.bad ? T.accent : T.muted, { a: s.seg(term.outB, term.outB + .3), track: 0 });
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- the bar: phases as workspaces, state as modules
+function hud(ctx, h, f) {
+  const T = h.T, cy = BAR.y + BAR.h / 2 + 1;
+  ctx.fillStyle = T.panel; ctx.beginPath(); ctx.roundRect(BAR.x, BAR.y, BAR.w, BAR.h, 12); ctx.fill();
+  ctx.strokeStyle = alpha(T.muted, .45); ctx.lineWidth = 2; ctx.stroke();
+  txt(ctx, 'PHASE', BAR.x + 24, cy, 13, T.muted, { track: 2.6 });
+  const ph = Math.round(h.val('phase'));
+  for (let i = 0; i < 8; i++) {
+    const x = BAR.x + 122 + i * 38;
+    if (i === ph) { ctx.fillStyle = T.ink; ctx.beginPath(); ctx.roundRect(x - 14, cy - 14, 28, 27, 7); ctx.fill(); txt(ctx, String(i), x, cy, 16, T.panel, { align: 'center', weight: 700, track: 0 }); }
+    else txt(ctx, String(i), x, cy, 16, i < ph ? T.ink : T.muted, { align: 'center', track: 0, a: i < ph ? 1 : .6 });
+  }
+  txt(ctx, String(h.chapter || '').toUpperCase(), W / 2, cy, 14, T.ink, { align: 'center', track: 3.2 });
+  let x = BAR.x + BAR.w - 24;
+  const mod = (label, value, color) => {
+    ctx.save(); ctx.font = Film.font(14, MONO, 700); ctx.letterSpacing = '0.8px'; const wv = ctx.measureText(value).width; ctx.restore();
+    txt(ctx, value, x, cy, 14, color, { align: 'right', weight: 700, track: .8 }); x -= wv + 9;
+    ctx.save(); ctx.font = Film.font(11, MONO, 500); ctx.letterSpacing = '1.8px'; const wl = ctx.measureText(label).width; ctx.restore();
+    txt(ctx, label, x, cy, 11, T.muted, { align: 'right', track: 1.8 }); x -= wl + 30;
+  };
+  const refused = Math.round(h.val('refused')), ts = h.val('ts'), vpn = h.val('vpn');
+  mod('REFUSED', String(refused), refused > 0 ? T.accent : T.muted);
+  mod('TAILNET', ['—', 'UP', 'DOWN'][ts], ts === 2 ? T.accent : ts === 1 ? T.ok : T.muted);
+  mod('VPN', vpn ? 'MULLVAD' : '—', vpn ? T.ok : T.muted);
+  mod('SSH', h.val('ssh'), T.ink);
+  // progress rail under the tiles, with a tick per chapter
+  const ry = 1036, rx = 60, rw = 1800;
+  ctx.fillStyle = alpha(T.muted, .4); ctx.fillRect(rx, ry, rw, 2);
+  for (const c of f.chapters) ctx.fillRect(rx + rw * c.start / f.DURATION, ry - 4, 2, 10);
+  ctx.fillStyle = T.ink; ctx.fillRect(rx, ry - 1, rw * h.progress, 4);
+}
+
+// recap: earlier shots frozen near their end, one per beat, in another theme, with their statements
+function recapDraw(ids, per, theme, pose) {
+  return (ctx, s, f) => {
+    const idx = Math.min(ids.length - 1, Math.max(0, Math.floor(s.beat / per)));
+    const src = f.shot(ids[idx]), st = f.state(src, src.start + (src.end - src.start) * pose, f.themes[theme]);
+    const k = 1 + .04 * (1 - ease.outCubic(clamp((s.beat - idx * per) / per)));
+    ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale(k, k); ctx.translate(-W / 2, -H / 2);
+    src.draw(ctx, st, f); for (const sp of src.says) f.say(ctx, st, sp);
+    ctx.restore();
+  };
+}
+
+// ---------------------------------------------------------------- the shots (SCRIPT.md, one to one)
+const SAY = (text, caption, o = {}) => ({ text, caption, at: [104, 182], size: 58, accentScale: 1.4, per: .4, captionSize: 16, ...o });
+const shots = [
+  // 0 · the question
+  { id: 'hook', chapter: '0 · The question', theme: 'night', bars: 3, hud: false, cam: 'hook',
+    tw: { box: [1, 0, 3.5, 'outCubic'], agent: [1, 2.2, 3, 'outBack'] },
+    say: SAY('AN AI AGENT|WANTS A WHOLE|*COMPUTER.*') },
+  { id: 'ask', bars: 3, hud: false, cam: 'ask', tw: { ax: [1355, 0, 1.6] },
+    live: (L, s) => { L.ay -= 60 * Math.sin(Math.PI * s.seg(0, 1.6)); L.reach = REACH.map((_, i) => [i, s.seg(3 + i * .6, 4.6 + i * .6)]); },
+    say: SAY('HAND ONE OVER|AND STILL|*KEEP CONTROL?*', null, { start: .8, accentScale: 1.3 }) },
+  { id: 'title', bars: 2, in: { type: 'flash', beats: 1 }, cam: 'wide', head: 'OMARCHY-AGENT-SER5',
+    tw: { agent: [0, 0, .5], tiles: [1, 0, 1.2, 'outBack'], mac: [1, 1.5, 2.5], link: [1, 2.5, 4.5] },
+    term: { who: 'mac', cmd: './deploy.sh <phase> [--check]', b: 2 },
+    say: SAY('ONE BOX.|TWO USERS.|*SEVEN PHASES.*', 'BEELINK SER5 · OMARCHY 4 · ANSIBLE FROM THE MAC', { accentScale: 1.25 }) },
+
+  // I · the box (phases 0 and 1)
+  { id: 'install', chapter: 'I · The box', bars: 3, in: { type: 'dip', beats: 1 }, cam: 'box', set: { phase: 0 }, head: 'PHASE 0 · INSTALL · BY HAND, SEE INSTALL.md',
+    tw: { p22: [1, .5, 1.5, 'outBack'], selfstart: [1, 3.6, 4.6] },
+    term: { who: 'mac', cmd: 'gpg --verify omarchy.iso.sig omarchy.iso' },
+    say: SAY('PHASE 0:|INSTALL OMARCHY.|IT *STARTS ALONE.*', 'ISO SIGNATURE VERIFIED · DISK NOT ENCRYPTED') },
+  { id: 'preflight', bars: 2, cam: 'box', set: { phase: 1 }, head: 'PHASE 1 · PREFLIGHT · playbooks/00-preflight.yml',
+    tw: { snap: [1, 4.5, 5.5] },
+    live: (L, s) => { L.scan = s.seg(.6, 4.2); L.tags = [[1120, 392], [1520, 470], [1210, 610], [1480, 742]].map(([x, y], i) => ['PASS', x, y, s.seg(1 + i * .8, 1.5 + i * .8) * (1 - s.out(.6))]); },
+    term: { who: 'mac', cmd: './deploy.sh preflight --check' },
+    say: SAY('PHASE 1:|*LOOK FIRST.*', 'READ-ONLY CHECKS · A REPORT · ONE SNAPSHOT') },
+
+  // II · the walls (phase 2)
+  { id: 'run1', chapter: 'II · The walls', bars: 2, in: { type: 'dip', beats: 1 }, cam: 'wall', set: { phase: 2, ssh: { to: ':22 :2222', b: [2.4, 2.4] } }, head: 'PHASE 2 · CORE HARDENING · playbooks/10-system-hardening.yml',
+    tw: { p2222: [1, 1.8, 2.8, 'outBack'] },
+    term: { who: 'mac', cmd: './deploy.sh core' },
+    say: SAY('RUN ONE: SSH|ALSO ON *2222.*', 'PORT 22 STAYS OPEN, SO NOTHING CAN LOCK YOU OUT') },
+  { id: 'run2', bars: 2, cam: 'wall', set: { ssh: { to: ':2222', b: [2.4, 2.4] } }, head: 'PHASE 2 · CORE HARDENING · SECOND RUN',
+    tw: { linkTo: [1, .3, 1.6], p22x: [1, 2, 3] },
+    term: { who: 'mac', cmd: 'SER5_SSH_PORT=2222 ./deploy.sh core' },
+    say: SAY('RUN TWO:|*22 CLOSES.*', 'IT RUNS THROUGH 2222, SO 2222 IS PROVEN FIRST') },
+  { id: 'keys', bars: 2, cam: 'wall2', head: 'PHASE 2 · CORE HARDENING · SSH', tw: { lroom: [1, 0, 1.8] },
+    live: (L, s) => {
+      const k = s.seg(.8, 2.6), pw = s.seg(4, 5.2), back = s.seg(5.2, 6.4);
+      L.tokens = [
+        { kind: 'key', x: lerp(MAC[0] + 42, 1072, ease.inOutCubic(k)), y: LINKY, a: Math.min(1, k * 6) * (1 - s.seg(2.8, 3.4)), hit: clamp((k - .58) / .42) },
+        { kind: 'pw', x: lerp(MAC[0] + 42, BX.x - 22, ease.inCubic(pw)) - 46 * ease.outCubic(back), y: LINKY, a: Math.min(1, pw * 6) * (1 - s.seg(6.4, 7.2)), hit: pw >= 1 ? clamp(back) : 0 },
+      ];
+    },
+    term: { who: 'mac', cmd: 'ssh -p 2222 laurent@$SER5_IP' },
+    say: SAY('KEYS ONLY.|ONLY *LAURENT.*', 'NO PASSWORDS · NO ROOT LOGIN · LAN SUBNET ONLY') },
+  { id: 'off', bars: 2, cam: 'svc', head: 'PHASE 2 · CORE HARDENING · vars.yml', tw: { svc: [1, 0, 1], svcOff: [1, 1.6, 4.4, 'linear'] },
+    term: { who: 'ser5', cmd: 'sudo ser5-sanity-check' },
+    say: SAY('EVERYTHING ELSE:|*OFF.*', 'ROOT LOCKED · AUTOLOGIN REMOVED · SLEEP DISABLED') },
+
+  // III · the agent (phase 3)
+  { id: 'agent', chapter: 'III · The agent', bars: 2, in: { type: 'dip', beats: 1 }, cam: 'rooms', set: { phase: 3 }, head: 'PHASE 3 · THE AGENT USER · playbooks/20-agent-user.yml',
+    tw: { svc: [0, 0, .8], aroom: [1, 0, 1.4], ax: [HOME[0], 0, 0], ay: [HOME[1], 0, 0], agent: [1, 1.2, 2, 'outBack'], sandbox: [1, 2.4, 4.4] },
+    term: { who: 'mac', cmd: './deploy.sh agent' },
+    say: SAY('NOW ADD|*AGENT.*', 'UID 1100 · NO PASSWORD · NO GROUPS · NO SSH') },
+  { id: 'sudo', bars: 2, cam: 'room', set: { refused: { to: 1, b: [2, 2] } }, head: 'PHASE 3 · NO PATH TO PRIVILEGE', hitB: 2, deny: true,
+    live: (L, s) => probe(L, s, 'sudo', 2),
+    term: { who: 'agent', cmd: 'sudo -n true', b: .2 },
+    say: SAY('IT ASKS FOR ROOT:|*REFUSED.*', 'NO SUDOERS · POLKIT DENIES ALL · NONEWPRIVILEGES') },
+  { id: 'home', bars: 2, cam: 'rooms', set: { refused: { to: 2, b: [2.4, 2.4] } }, head: 'PHASE 3 · ISOLATION', hitB: 2.4, deny: true,
+    live: (L, s) => { probe(L, s, 'home', 2.4); L.lhide = s.seg(2.4, 3.6) * (1 - s.out(.8)); },
+    term: { who: 'agent', cmd: 'ls /home/laurent', b: .2 },
+    say: SAY('IT LOOKS FOR|YOUR FILES:|*NOT THERE.*', '/HOME/LAURENT, /ROOT AND /BOOT ARE INACCESSIBLE') },
+  { id: 'limits', bars: 2, cam: 'room', head: 'PHASE 3 · RESOURCE LIMITS · vars.yml', tw: { limits: [1, 0, .8] },
+    live: (L, s) => { L.load = [0, 1, 2].map(i => { const r = s.seg(.6 + i * .25, 1.6 + i * .25), settle = s.seg(5.5 + i * .2, 7.5); return lerp(lerp(.1, .86, ease.inCubic(r)) - (r >= 1 ? .06 * (1 - Math.exp(-6 * (s.beat - 1.6 - i * .25))) : 0), .3, ease.inOutCubic(settle)); }); },
+    term: { who: 'ser5', cmd: 'systemctl show user-1100.slice' },
+    say: SAY('IT RUNS WILD:|*CAPPED.*', 'MEMORYMAX 60% · CPUQUOTA 800% · TASKSMAX 4096') },
+  { id: 'display', bars: 3, cam: 'room', head: 'PHASE 3 · ITS DISPLAY · playbooks/25-agent-display.yml', tw: { disp: [1, .3, 1.8], browser: [1, 3.2, 4.2, 'outBack'] },
+    live: (L, s) => { L.grim = s.seg(8, 9.2); },
+    term: { who: 'ser5', cmd: 'sudo ser5-agent-run chromium https://example.org' },
+    say: SAY('IT GETS A SCREEN.|A *VIRTUAL* ONE.', 'HEADLESS HYPRLAND · 1920×1080 · NO LOGIN SESSION') },
+
+  // IV · the way out (phase 4)
+  { id: 'tunnel', chapter: 'IV · The way out', bars: 3, in: { type: 'dip', beats: 1 }, cam: 'top', set: { phase: 4, vpn: { to: 1, b: [4, 4] } }, head: 'PHASE 4 · MULLVAD · playbooks/30-vpn.yml',
+    tw: { net: [1, 0, 2.5, 'outCubic'], wall: [1, 1.2, 2.8], tunnel: [1, 2, 3.6, 'outCubic'], flow: [1, 3.6, 4.6] },
+    term: { who: 'mac', cmd: './deploy.sh vpn' },
+    say: SAY('ONE WAY OUT:|*THE TUNNEL.*', 'MULLVAD · LOCKDOWN ON · IPV6 OFF') },
+  { id: 'lan', bars: 2, cam: 'wide', set: { refused: { to: 3, b: [2, 2] } }, head: 'PHASE 4 · THE FIREWALL TABLE inet ser5', hitB: 2, deny: true, tw: { router: [1, 0, .8] },
+    live: (L, s) => probe(L, s, 'lan', 2),
+    term: { who: 'agent', cmd: 'curl -m 5 http://192.168.1.1', b: .2 },
+    say: SAY('IT TRIES THE LAN:|*DROPPED.*', 'UID 1100 MAY LEAVE ON LO OR WG0-MULLVAD ONLY') },
+  { id: 'allowed', bars: 2, cam: 'up', head: 'PHASE 4 · AGENT EGRESS', hitB: 2.4, deny: false,
+    live: (L, s) => probe(L, s, 'net', 2.4),
+    term: { who: 'agent', cmd: 'curl https://example.org', b: .2 },
+    say: SAY('THE INTERNET,|VIA THE TUNNEL:|*ALLOWED.*', 'TUNNEL DOWN? THEN AGENT HAS NO EXIT AT ALL') },
+
+  // V · the twist (phase 5)
+  { id: 'remote', chapter: 'V · The twist', bars: 2, in: { type: 'dip', beats: 1 }, cam: 'wide', set: { phase: 5, ts: { to: 1, b: [4, 4] } }, head: 'PHASE 5 · TAILSCALE · playbooks/40-remote-access.yml',
+    tw: { rmac: [1, 0, 1.2], tsd: [1, .8, 1.8], tlink: [1, 2, 4] },
+    term: { who: 'mac', cmd: './deploy.sh tailscale' },
+    say: SAY('YOU WANT IN,|FROM *ANYWHERE.*', 'TAILSCALE · TAG:SER5 · TCP 2222 AND NOTHING ELSE') },
+  { id: 'drop', bars: 3, in: { type: 'punch', beats: 1 }, theme: 'alarm', cam: 'twist', set: { ts: { to: 2, b: [1, 1] } }, head: 'PLAN.md §4.4 · WHY TAILSCALE WAS DROPPING',
+    tw: { tpk: [1, 0, .4], tbroken: [1, .6, 1.6] },
+    term: { who: 'mac', cmd: 'ssh ser5', b: 1, out: 'ssh: connect to host ser5: Operation timed out', outB: 5, bad: true },
+    say: SAY('BUT LOCKDOWN|KEPT *DROPPING IT.*', 'WHICHEVER DAEMON CONNECTED LAST WON THE ROUTE') },
+  { id: 'mark', bars: 3, in: { type: 'flash', beats: 1 }, theme: 'night', cam: 'twist', set: { ts: { to: 1, b: [4, 4] } }, head: 'PHASE 5 · THE FIX · templates/ser5.nft.j2',
+    tw: { gate: [1, 1.6, 2.8, 'outBack'], tbroken: [0, 3.4, 4.6] },
+    term: { who: 'ser5', cmd: 'sudo nft list table inet ser5' },
+    say: SAY('THE FIX:|ONE *PACKET MARK.*', "A RULE MATCHES TAILSCALED'S OWN MARK, 0x80000") },
+  { id: 'order', bars: 2, cam: 'wide', head: 'PHASE 5 · NOTHING DEPENDS ON START ORDER', tw: { wdog: [1, 1, 2] },
+    term: { who: 'ser5', cmd: 'ip rule' },
+    say: SAY('NO START ORDER.|*NO RACE.*', 'LOADED BEFORE THE NETWORK · WATCHDOG EVERY 2 MIN') },
+
+  // VI · the witness (phases 6 and 7)
+  { id: 'check', chapter: 'VI · The witness', bars: 2, in: { type: 'dip', beats: 1 }, cam: 'wide', set: { phase: 6 }, head: 'PHASE 6 · SANITY CHECK · playbooks/50-sanity-check.yml', hitB: 2.4, deny: true,
+    live: (L, s) => { ['sudo', 'home', 'lan'].forEach((n, i) => probe(L, s, n, 2.4 + i * .5, i === 0)); L.shake *= .5;
+      L.tags = [[1700, 640], [1250, 628], [1122, 802]].map(([x, y], i) => ['PASS', x, y, s.seg(3.4 + i * .5, 3.9 + i * .5)]); },
+    term: { who: 'mac', cmd: './deploy.sh verify' },
+    say: SAY('EVERY DAY, IT|*ATTACKS* ITSELF.', 'SER5-SANITY-CHECK · DAILY AND AFTER EVERY UPDATE') },
+  { id: 'log', bars: 3, cam: 'log', set: { phase: 7 }, head: 'PHASE 7 · MONITORING · playbooks/60-agent-monitoring.yml', tw: { log: [1, 0, 1.6], lines: [3, 2.4, 8.4, 'linear'] },
+    term: { who: 'ser5', cmd: 'tail -f /var/log/ser5/agent-notify.log' },
+    say: SAY('EVERY REFUSAL|IS *WRITTEN DOWN.*', 'KERNEL AUDIT · FIREWALL LOG · SYSTEMD ACCOUNTING') },
+  { id: 'reach', bars: 2, cam: 'reach', set: { refused: { to: 4, b: [2, 2] } }, head: 'PHASE 7 · OUT OF ITS REACH', hitB: 2, deny: true,
+    live: (L, s) => probe(L, s, 'log', 2),
+    term: { who: 'agent', cmd: 'cat /var/log/ser5/agent-notify.log', b: .2 },
+    say: SAY("WHERE AGENT|*CAN'T REACH.*", 'ROOT:WHEEL 0750 · ROTATES AT 5 MB · NEVER SENT', { start: .8, accentScale: 1.3 }) },
+
+  // VII · the keys
+  { id: 'recap', chapter: 'VII · The keys', bars: 2, in: { type: 'flash', beats: 1 }, theme: 'day',
+    draw: recapDraw(['install', 'run2', 'sudo', 'home', 'display', 'allowed', 'mark', 'log'], 1, 'day', .9) },
+  { id: 'end', bars: 4, in: { type: 'fade', beats: 1 }, theme: 'day', cam: 'wide', head: 'OMARCHY-AGENT-SER5 · README.md',
+    live: (L, s) => { ['sudo', 'home', 'lan', 'net'].forEach((n, i) => { const def = PROBE[n]; L.probes.push({ def, p: s.seg(.5 + i * .7, 3 + i * .7) }); }); },
+    term: { who: 'mac', cmd: './deploy.sh core --check', b: 7 },
+    say: SAY('GIVE IT THE|COMPUTER.|*KEEP THE KEYS.*', 'PHASES 2-7: WRITTEN, NOT YET RUN ON THE MACHINE', { accentScale: 1.2, start: .5 }) },
+];
+// every shot that has a camera draws the world; layer values carry forward from shot to shot
+{ let state = { ...DEFAULT }; for (const sh of shots) { BASE[sh.id] = { ...state }; for (const [k, v] of Object.entries(sh.tw || {})) state[k] = v[0]; if (sh.cam) sh.draw = drawShot; } }
+
+// ---------------------------------------------------------------- score: one tempo map for picture and sound
+function score(ac, bus, f, at) {
+  const { out, verb } = bus, bpb = f.bpb;
+  const play = (t, fn) => { const ct = at(t); if (ct >= 0) fn(ct); };
+  const each = (b0, b1, step, fn) => { for (let b = b0; b < b1 - 1e-6; b += step) play(f.time(b), t => fn(t, b)); };
+  const B = id => f.shot(id).b0;
+  const cI = B('install'), cII = B('run1'), cIII = B('agent'), cIV = B('tunnel'), cV = B('remote'), cDrop = B('drop'), cFix = B('mark'), cVI = B('check'), cRe = B('recap'), cFin = B('end'), cEnd = f.shot('end').b1;
+  const chord = { Am: ['A2', 'E3', 'A3', 'C4'], F: ['F2', 'C3', 'F3', 'A3'], C: ['C3', 'G3', 'C4', 'E4'], G: ['G2', 'D3', 'G3', 'B3'], Dm: ['D3', 'A3', 'D4', 'F4'], E: ['E2', 'B2', 'E3', 'G#3'], A: ['A2', 'E3', 'A3', 'C#4'] };
+  const bassOf = { Am: 'A1', F: 'F1', C: 'C2', G: 'G1', Dm: 'D2', E: 'E1', A: 'A1' }, prog = ['Am', 'F', 'C', 'G'];
+  const nameAt = b => b >= cFin ? 'A' : b >= cDrop && b < cFix ? (Math.floor((b - cDrop) / 8) % 2 ? 'E' : 'Dm') : prog[Math.floor(b / 8) % 4];
+  const quiet = b => b >= cDrop - bpb && b < cFix;       // the bar before the twist, and the twist itself
+  // pads: a chord every two bars
+  for (let b = 0; b < cEnd; b += bpb * 2) {
+    const dur = f.time(Math.min(cEnd + bpb, b + bpb * 2)) - f.time(b) + .3, name = nameAt(b);
+    play(f.time(b), t => { A.pad(ac, t, dur, out, { notes: chord[name], g: b < cI ? .04 : .055 }); A.pad(ac, t, dur, verb, { notes: chord[name], g: .028 }); });
+  }
+  // a tick on every beat, and key clicks while a command is typed
+  each(0, cEnd, 1, (t, b) => A.tick(ac, t, out, b % bpb ? .09 : .16));
+  for (const sh of f.shots) if (sh.term) each(sh.b0 + (sh.term.b ?? .5), sh.b0 + (sh.term.b ?? .5) + typeBeats(sh.term), .25, (t, b) => A.tick(ac, t, out, .05 + .03 * ((b * 4) % 3 === 0), 5400 + 600 * ((b * 4) % 2)));
+  // drums: enter with chapter I, fill in with every chapter, drop out for the twist
+  each(cI, cII, 2, t => A.kick(ac, t, out, .7));
+  each(cII, cEnd - bpb * 2, 1, (t, b) => { if (!quiet(b)) A.kick(ac, t, out, b % 2 ? .55 : .78); });
+  each(cDrop, cFix, bpb, t => A.kick(ac, t, out, .8));
+  each(cII + bpb * 2, cFin, .5, (t, b) => { if (!quiet(b)) A.hat(ac, t, out, b % 1 ? .08 : .045); });
+  each(cIV, cFin, .25, (t, b) => { if (!quiet(b) && (b * 4) % 2) A.hat(ac, t, out, .035); });
+  each(cIII + 1, cFin, 2, (t, b) => { if (!quiet(b)) A.clap(ac, t, verb, .2); });
+  // bass: quarter notes on the root from chapter II
+  for (let b = cII; b < cEnd; b += 1) { if (b >= cDrop - 2 && b < cDrop) continue; const name = nameAt(b); play(f.time(b), t => A.bass(ac, t, out, { note: bassOf[name], g: quiet(b) ? .14 : b % 2 ? .17 : .25, d: .32 })); }
+  // an arpeggio where traffic flows: the tunnel, the fix, the ending
+  const arp = { Am: ['A4', 'C5', 'E5', 'C5'], F: ['F4', 'A4', 'C5', 'A4'], C: ['G4', 'C5', 'E5', 'C5'], G: ['G4', 'B4', 'D5', 'B4'], A: ['A4', 'C#5', 'E5', 'C#5'], Dm: ['D4', 'F4', 'A4', 'F4'], E: ['E4', 'G#4', 'B4', 'G#4'] };
+  const arpOn = b => (b >= cIV && b < cV) || (b >= cFix && b < cVI) || b >= cRe;
+  each(cIV, cEnd - bpb, .5, (t, b) => { if (arpOn(b)) A.pluck(ac, t, verb, { note: arp[nameAt(b)][Math.round(b * 2) % 4], g: .065, d: .35 }); });
+  // every payoff word gets a soft hit, placed from the text itself
+  for (const h of f.hits) play(h.t, t => { A.kick(ac, t, out, .32); A.hat(ac, t, verb, .08, .2); });
+  // probes: a refusal is a thud, the one allowed request is a ping
+  for (const sh of f.shots) if (sh.hitB !== undefined) play(f.time(sh.b0 + sh.hitB), t => { if (sh.deny) { A.impact(ac, t, out, .4); A.sub(ac, t, out, { note: 'A0', g: .38, d: 1.1 }); } else A.ping(ac, t, verb, { freq: 1760, g: .14, d: 1.6 }); });
+  // chapter marks: a whoosh into each dip and flash, a riser and an impact for the twist
+  for (const id of ['title', 'install', 'run1', 'agent', 'tunnel', 'remote', 'check', 'mark', 'recap']) play(f.time(B(id)) - .25, t => A.whoosh(ac, t, verb, { g: .18, d: .6 }));
+  play(f.time(cDrop - 2), t => A.riser(ac, t, f.time(cDrop) - f.time(cDrop - 2), out, .16));
+  play(f.time(cDrop), t => { A.impact(ac, t, out, .6); A.sub(ac, t, out, { note: 'D1', g: .5, d: 2.2 }); });
+  play(f.time(cFix + 2), t => A.ping(ac, t, verb, { freq: 1318.5, g: .12, d: 1.4 }));
+  each(cRe, cFin, 1, t => A.tick(ac, t, out, .26, 5200));
+  play(f.time(cFin), t => A.ping(ac, t, verb, { freq: 1760, g: .13, d: 2.2 }));
+}
+
+// ---------------------------------------------------------------- create
+Film.create({
+  W, H, FPS: 30,
+  tempo: [{ bar: 0, bpm: 96 }, { bar: 8, bpm: 104 }, { bar: 21, bpm: 110 }, { bar: 32, bpm: 114 }, { bar: 39, bpm: 118 }, { bar: 49, bpm: 120 }, { bar: 56, bpm: 124 }],
+  themes: {   // Tokyo Night, Omarchy's default theme; ok = what is allowed, accent = the agent and what it is refused
+    night: { bg: '#13141c', panel: '#1a1b26', ink: '#c0caf5', muted: '#7a83ad', accent: '#f7768e', ok: '#9ece6a', texture: 'grid', grain: .05, vignette: .3 },
+    alarm: { bg: '#1a1014', panel: '#24151b', ink: '#f1d7dc', muted: '#a47883', accent: '#ff5f7e', ok: '#9ece6a', texture: 'grid', grain: .07, vignette: .45 },
+    day: { bg: '#cfd0d7', panel: '#e1e2e7', ink: '#1f2335', muted: '#6a6f8c', accent: '#d81e5b', ok: '#3e6b1f', texture: 'grid', grain: .035, vignette: .12 },
+  },
+  type: { display: '"Archivo", sans-serif', mono: MONO },
+  fonts: ['800 64px "Archivo"', '500 20px "JetBrains Mono"', '700 20px "JetBrains Mono"'],
+  initial: { phase: -1, ssh: ':22', vpn: 0, ts: 0, refused: 0 },
+  tween: 0,
+  shots, hud, score,
+  tail: .8,
+});
+</script></body></html>

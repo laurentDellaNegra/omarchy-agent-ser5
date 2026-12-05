@@ -1,0 +1,17 @@
+# Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+[Unit]
+Description=Report pending updates and known-vulnerable packages
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ser5-update-report
+DynamicUser=yes
+StateDirectory=ser5-update-report
+Environment=CHECKUPDATES_DB=%S/ser5-update-report/db
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes

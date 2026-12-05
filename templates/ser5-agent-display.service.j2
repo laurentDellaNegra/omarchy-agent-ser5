@@ -1,0 +1,18 @@
+# Managed by omarchy-agent-ser5 (playbooks/25-agent-display.yml).
+#
+# A unit of the agent's own systemd manager, so the manager's sandbox applies
+# to it. Installed for every user and skipped by all but {{ restricted_user }}.
+[Unit]
+Description=Virtual display for {{ restricted_user }} ({{ agent_display_backend }}, no screen attached)
+ConditionUser={{ restricted_user }}
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/ser5/agent-display start
+ExecStartPost=/usr/local/lib/ser5/agent-display ready
+ExecStopPost=/usr/local/lib/ser5/agent-display stopped
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

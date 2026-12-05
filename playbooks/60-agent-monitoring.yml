@@ -1,0 +1,304 @@
+---
+# Phase 7 — agent monitoring.
+#
+# Records what the restricted user does from places it cannot reach (PLAN.md
+# section 4.7), and writes what needs the admin's attention to one log file on
+# the machine. Nothing is sent anywhere.
+#
+#   kernel audit rules     programs started, file access refused
+#   inet ser5              connections made and refused (already logging)
+#   systemd accounting     CPU, memory, traffic (already on the slice)
+#   ser5-agent-monitor     turns the above into /var/log/ser5/agent-notify.log
+#
+# Every store has a size cap.
+
+- name: Agent monitoring
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    # Unique, so an earlier run's line cannot be mistaken for this one's.
+    mon_token: "ser5-deploy-{{ lookup('pipe', 'date +%s') }}"
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Look for the phases this one builds on
+      ansible.builtin.stat:
+        path: "/etc/ser5/phases/{{ item }}"
+      loop:
+        - agent
+        - vpn
+      register: mon_markers
+
+    - name: Require the agent and VPN phases
+      ansible.builtin.assert:
+        that: mon_markers.results | map(attribute='stat.exists') | min
+        fail_msg: "Run ./deploy.sh agent and ./deploy.sh vpn first: monitoring uses the account and the firewall table."
+
+    - name: Look up the admin account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ login_user }}"
+
+    - name: Remember the admin's home
+      ansible.builtin.set_fact:
+        login_home: "{{ ansible_facts.getent_passwd[login_user][4] }}"
+
+    # Validation V5. The audit package is a dependency of PAM on Arch, so it
+    # should be present; this playbook does not install it.
+    - name: Check that the audit tools are installed
+      ansible.builtin.command:
+        argv: [pacman, -Q, audit]
+      register: mon_audit_pkg
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Stop if the audit tools are missing
+      ansible.builtin.assert:
+        that: mon_audit_pkg.rc == 0
+        fail_msg: >-
+          The package 'audit' is not installed. It would be a new package on
+          this machine; add it deliberately (sudo pacman -S --needed audit, on
+          the SER5) and run this phase again.
+
+    - name: Ask the kernel whether auditing is available
+      ansible.builtin.command:
+        argv: [auditctl, -s]
+      register: mon_audit_status
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Stop if the kernel has auditing off
+      ansible.builtin.assert:
+        that: mon_audit_status.rc == 0
+        fail_msg:
+          - "The kernel does not answer audit requests, so auditing is compiled out or disabled at boot (audit=0)."
+          - "{{ mon_audit_status.stderr }}"
+          - "This is validation V5 failing. Nothing was changed."
+
+    # --- Audit --------------------------------------------------------------
+    - name: Cap the audit log
+      ansible.builtin.lineinfile:
+        path: /etc/audit/auditd.conf
+        regexp: '^\s*{{ item.key }}\s*='
+        line: "{{ item.key }} = {{ item.value }}"
+      loop:
+        - { key: max_log_file, value: "{{ agent_audit_max_file_mb }}" }
+        - { key: num_logs, value: "{{ agent_audit_num_logs }}" }
+        - { key: max_log_file_action, value: ROTATE }
+        - { key: space_left_action, value: SYSLOG }
+        - { key: admin_space_left_action, value: SUSPEND }
+        - { key: disk_full_action, value: SUSPEND }
+        - { key: disk_error_action, value: SUSPEND }
+      loop_control:
+        label: "{{ item.key }}"
+      notify: Reload the auditd configuration
+
+    - name: Install the audit rules for the agent
+      ansible.builtin.template:
+        src: ../templates/audit-50-ser5-agent.rules.j2
+        dest: /etc/audit/rules.d/50-ser5-agent.rules
+        owner: root
+        group: root
+        mode: "0640"
+      notify: Load audit rules
+
+    - name: Start auditd at every boot
+      ansible.builtin.systemd:
+        name: auditd.service
+        enabled: true
+        state: started
+
+    - name: Look for the unit that loads audit rules at boot
+      ansible.builtin.command:
+        argv: [systemctl, list-unit-files, --no-legend, --no-pager, audit-rules.service]
+      register: mon_rules_unit
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Load audit rules at every boot
+      ansible.builtin.systemd:
+        name: audit-rules.service
+        enabled: true
+      when: mon_rules_unit.stdout | trim | length > 0
+
+    - name: Apply the audit configuration now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read the loaded audit rules
+      ansible.builtin.command:
+        argv: [auditctl, -l]
+      register: mon_rules
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Confirm both rule sets are loaded
+      ansible.builtin.assert:
+        that:
+          - "'ser5_agent_exec' in mon_rules.stdout"
+          - "'ser5_agent_denied' in mon_rules.stdout"
+        fail_msg: "The audit rules did not load: {{ mon_rules.stdout }}"
+      when: not ansible_check_mode
+
+    # --- Journal ------------------------------------------------------------
+    - name: Create the journald drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Cap the journal
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/ser5-size.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/60-agent-monitoring.yml).
+          [Journal]
+          SystemMaxUse={{ journal_max_use }}
+      notify: Restart journald
+
+    # --- Monitor ------------------------------------------------------------
+    - name: Create the directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/ser5, group: root, mode: "0755" }
+        - { path: /etc/ser5/phases, group: root, mode: "0755" }
+        # The admin reads it without sudo; the agent cannot.
+        - { path: /var/log/ser5, group: wheel, mode: "0750" }
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Install the monitor
+      ansible.builtin.copy:
+        src: ../files/ser5-agent-monitor.py
+        dest: /usr/local/sbin/ser5-agent-monitor
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "python3 -m py_compile %s"
+      notify: Restart the monitor
+
+    - name: Install the monitor's settings
+      ansible.builtin.template:
+        src: ../templates/agent-monitor.json.j2
+        dest: /etc/ser5/agent-monitor.json
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart the monitor
+
+    - name: Install the report command
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/ser5-agent-report
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/env bash
+          # Managed by omarchy-agent-ser5 (playbooks/60-agent-monitoring.yml).
+          #
+          # Prints the notifications of a period and a summary of the full record.
+          #   sudo ser5-agent-report [--hours N]     default: the last 24 hours
+          if [[ "${EUID}" -ne 0 ]]; then
+              echo "Run this as root, on the SER5: sudo ser5-agent-report" >&2
+              exit 77
+          fi
+          exec /usr/local/sbin/ser5-agent-monitor report "$@"
+
+    - name: Install the monitor unit
+      ansible.builtin.template:
+        src: ../templates/ser5-agent-monitor.service.j2
+        dest: /etc/systemd/system/ser5-agent-monitor.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart the monitor
+
+    - name: Apply the monitor changes now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Run the monitor at every boot
+      ansible.builtin.systemd:
+        name: ser5-agent-monitor.service
+        enabled: true
+        state: started
+      when: not ansible_check_mode
+
+    # --- Prove it end to end ------------------------------------------------
+    - name: Do something the agent must not, as the agent
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, sudo, -n, "true", "{{ mon_token }}"]
+      register: mon_probe
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Wait for the notification
+      ansible.builtin.command:
+        argv: [grep, -c, " WARN privilege sudo -n true {{ mon_token }}", /var/log/ser5/agent-notify.log]
+      register: mon_notified
+      changed_when: false
+      failed_when: false
+      retries: 10
+      delay: 2
+      until: mon_notified.rc == 0
+      when: not ansible_check_mode
+
+    - name: Confirm the attempt was refused and recorded
+      ansible.builtin.assert:
+        that:
+          - mon_probe.rc != 0
+          - mon_notified.rc == 0
+        fail_msg: >-
+          Probe exit code {{ mon_probe.rc | default('?') }} (must not be 0);
+          notification {{ 'found' if mon_notified.rc | default(1) == 0 else 'missing' }}.
+          Read journalctl -u ser5-agent-monitor and ausearch -k ser5_agent_exec on the SER5.
+      when: not ansible_check_mode
+
+    - name: Record that the monitoring phase is deployed
+      ansible.builtin.copy:
+        dest: /etc/ser5/phases/monitor
+        owner: root
+        group: root
+        mode: "0644"
+        content: "Deployed by playbooks/60-agent-monitoring.yml. The sanity check tests this phase while the file exists.\n"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Reload the auditd configuration
+      ansible.builtin.command:
+        argv: [systemctl, kill, --signal=HUP, auditd.service]
+      changed_when: true
+
+    - name: Load audit rules
+      ansible.builtin.command:
+        argv: [augenrules, --load]
+      changed_when: true
+
+    - name: Restart journald
+      ansible.builtin.systemd:
+        name: systemd-journald.service
+        state: restarted
+
+    - name: Restart the monitor
+      ansible.builtin.systemd:
+        name: ser5-agent-monitor.service
+        state: restarted

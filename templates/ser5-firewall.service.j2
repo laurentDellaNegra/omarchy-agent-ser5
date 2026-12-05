@@ -1,0 +1,23 @@
+# Managed by omarchy-agent-ser5 (playbooks/30-vpn.yml).
+#
+# Loads the table before any interface comes up. It is deliberately not
+# ordered against mullvad-daemon or tailscaled.
+# nftables.service stays disabled: it would load Arch's sample ruleset and
+# flush every table, Mullvad's included, when stopped.
+[Unit]
+Description=ser5 firewall table (tailnet guard, Mullvad bridge, agent egress)
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+After=local-fs.target systemd-modules-load.service
+ConditionPathExists=/etc/ser5/ser5.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/ser5/ser5.nft
+ExecReload=/usr/bin/nft -f /etc/ser5/ser5.nft
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/20-agent-user.yml).
+#
+# Runs a command as {{ restricted_user }}, inside its sandbox.
+#
+#   sudo ser5-agent-run <command> [arguments...]
+#
+# The command becomes a unit of the agent's own systemd manager, so it gets
+# the same confinement as the agent's services: no privilege gain, private
+# /tmp, no view of other users' processes, the slice's network and resource
+# limits. With a terminal on both ends it is interactive; otherwise input and
+# output are passed through, which is what scripts want.
+set -euo pipefail
+
+AGENT_USER="{{ restricted_user }}"
+AGENT_UID="{{ restricted_uid }}"
+RUNTIME_DIR="/run/user/${AGENT_UID}"
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: sudo ser5-agent-run <command> [arguments...]" >&2
+    exit 64
+fi
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Run this as root, on the SER5: sudo ser5-agent-run $*" >&2
+    exit 77
+fi
+if [[ ! -S "${RUNTIME_DIR}/bus" ]]; then
+    echo "The systemd manager of ${AGENT_USER} is not running." >&2
+    echo "Start it with: sudo systemctl start user@${AGENT_UID}.service" >&2
+    exit 69
+fi
+
+AGENT_HOME="$(getent passwd "${AGENT_USER}" | cut -d: -f6)"
+if [[ -t 0 && -t 1 ]]; then
+    io_mode=(--pty)
+else
+    io_mode=(--pipe)
+fi
+
+# The caller's directory may be one the agent cannot enter.
+cd /
+
+exec runuser -u "${AGENT_USER}" -- env -i \
+    HOME="${AGENT_HOME}" \
+    USER="${AGENT_USER}" \
+    LOGNAME="${AGENT_USER}" \
+    PATH=/usr/local/bin:/usr/bin \
+    TERM="${TERM:-dumb}" \
+    XDG_RUNTIME_DIR="${RUNTIME_DIR}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${RUNTIME_DIR}/bus" \
+    systemd-run --user --quiet --collect --wait "${io_mode[@]}" \
+    --working-directory="${AGENT_HOME}" \
+    --setenv=TERM="${TERM:-dumb}" \
+    -- "$@"

@@ -1,0 +1,316 @@
+---
+# Phase 3, part 2 — the agent's virtual display.
+#
+# A display server with no screen attached, run as a unit of the agent's own
+# systemd manager (PLAN.md section 4.3). Applications the agent starts open
+# there. It is not a login: no virtual terminal, no keyboard, no password.
+#
+# The backend is agent_display_backend in vars.yml. The unit files live in
+# /etc/systemd/user, owned by root, and carry ConditionUser, so the admin's
+# session ignores them and the agent cannot edit them.
+
+- name: Agent display
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    display_lib: /usr/local/lib/ser5
+    display_units: /etc/systemd/user
+    display_packages:
+      hyprland: []
+      xvfb: [xorg-server-xvfb]
+    display_vnc_packages:
+      hyprland: [wayvnc]
+      xvfb: [x11vnc]
+    agent_systemctl:
+      - runuser
+      - -u
+      - "{{ restricted_user }}"
+      - --
+      - env
+      - "XDG_RUNTIME_DIR=/run/user/{{ restricted_uid }}"
+      - systemctl
+      - --user
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Check the settings
+      ansible.builtin.assert:
+        that:
+          - agent_display_backend in display_packages
+          - agent_display_resolution is match('^[0-9]+x[0-9]+$')
+        fail_msg: "agent_display_backend must be hyprland or xvfb, and agent_display_resolution like 1920x1080."
+
+    - name: Require the agent phase
+      ansible.builtin.stat:
+        path: /etc/ser5/phases/agent
+      register: display_agent_marker
+
+    - name: Stop if the agent user is not set up
+      ansible.builtin.assert:
+        that: display_agent_marker.stat.exists
+        fail_msg: "Run playbooks/20-agent-user.yml first (./deploy.sh agent runs both)."
+
+    # Viewing goes through an SSH port forward, which Phase 2 controls.
+    - name: Require the SSH forward that viewing needs
+      ansible.builtin.assert:
+        that:
+          - ssh_allow_tcp_forwarding == 'local'
+          - ('127.0.0.1:' ~ agent_display_vnc_port) in (ssh_permit_open | string).split()
+        fail_msg: >-
+          agent_display_vnc is on, but SSH does not allow the forward. In
+          vars.yml set ssh_allow_tcp_forwarding: "local" and
+          ssh_permit_open: "127.0.0.1:{{ agent_display_vnc_port }}", run
+          ./deploy.sh core, then this phase again.
+      when: agent_display_vnc | bool
+
+    # --- Packages -----------------------------------------------------------
+    # Nothing for the default backend with viewing off.
+    - name: Install what the chosen backend needs
+      community.general.pacman:
+        name: "{{ display_wanted }}"
+        state: present
+        update_cache: false
+      vars:
+        display_wanted: >-
+          {{ display_packages[agent_display_backend]
+             + (display_vnc_packages[agent_display_backend] if agent_display_vnc | bool else []) }}
+      when: display_wanted | length > 0
+
+    # --- Files --------------------------------------------------------------
+    - name: Create the directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ display_lib }}"
+        - /etc/ser5/agent-display
+        - "{{ display_units }}/default.target.wants"
+        - "{{ display_units }}/ser5-agent-display.service.wants"
+
+    - name: Install the Hyprland configuration for the virtual display
+      ansible.builtin.template:
+        src: ../templates/agent-display-hyprland.lua.j2
+        dest: /etc/ser5/agent-display/hyprland.lua
+        owner: root
+        group: root
+        mode: "0644"
+      register: display_config
+
+    # macOS Screen Sharing cannot connect to a VNC server that asks for no
+    # password: it loops on its own password prompt. The password protects
+    # nothing the SSH tunnel does not already (the agent controls this display
+    # and can read the file); it exists so the Mac's built-in client works.
+    # It is made on the SER5 and never leaves it: read it there with
+    #   sudo cat /etc/ser5/agent-vnc/password
+    # VNC authentication uses the first 8 characters only.
+    - name: Create the VNC password directory
+      ansible.builtin.file:
+        path: /etc/ser5/agent-vnc
+        state: directory
+        owner: root
+        group: "{{ restricted_user }}"
+        mode: "0750"
+      when: agent_display_vnc | bool
+
+    - name: Make the VNC password, once
+      ansible.builtin.shell:
+        # No pipefail: tr is stopped by SIGPIPE once head has its 8 characters.
+        # The pattern test catches a short read instead. (Not ${#pw}: Ansible
+        # renders this through Jinja, where an open brace and # start a comment.)
+        cmd: |
+          umask 077
+          pw="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 8)"
+          [[ "${pw}" =~ ^[A-Za-z0-9]{8}$ ]] || exit 1
+          printf '%s\n' "${pw}" > /etc/ser5/agent-vnc/password.new
+          mv /etc/ser5/agent-vnc/password.new /etc/ser5/agent-vnc/password
+        creates: /etc/ser5/agent-vnc/password
+        executable: /bin/bash
+      register: vnc_password_made
+      when: agent_display_vnc | bool
+
+    - name: Let the agent's VNC server read the password
+      ansible.builtin.file:
+        path: /etc/ser5/agent-vnc/password
+        owner: root
+        group: "{{ restricted_user }}"
+        mode: "0640"
+      register: vnc_password_file
+      when: agent_display_vnc | bool and not ansible_check_mode
+
+    # Chromium's wrapper (/usr/bin/chromium) reads its flags from
+    # ~/.config/chromium-flags.conf. --password-store=basic keeps the agent's
+    # Chromium off the GNOME keyring: there is no one to answer its unlock
+    # prompt, and that prompt crashes inside the agent's sandbox. The file is
+    # in the agent's home, so the agent can change it; it only governs the
+    # agent's own browser.
+    - name: Look up the agent's home for its browser flags
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ restricted_user }}"
+
+    - name: Set the agent's Chromium flags
+      ansible.builtin.copy:
+        dest: "{{ ansible_facts.getent_passwd[restricted_user][4] }}/.config/chromium-flags.conf"
+        owner: "{{ restricted_user }}"
+        group: "{{ restricted_user }}"
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/25-agent-display.yml).
+          # agent_chromium_flags in vars.yml.
+          {% for flag in agent_chromium_flags %}
+          {{ flag }}
+          {% endfor %}
+
+    - name: Install the display launcher
+      ansible.builtin.template:
+        src: ../templates/ser5-agent-display.sh.j2
+        dest: "{{ display_lib }}/agent-display"
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "bash -n %s"
+      register: display_launcher
+
+    - name: Install the display units
+      ansible.builtin.template:
+        src: "../templates/{{ item }}.j2"
+        dest: "{{ display_units }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - ser5-agent-display.service
+        - ser5-agent-vnc.service
+      register: display_unit_files
+
+    - name: Start the display with the agent's manager
+      ansible.builtin.file:
+        src: ../ser5-agent-display.service
+        dest: "{{ display_units }}/default.target.wants/ser5-agent-display.service"
+        state: link
+        force: true
+        follow: false
+
+    - name: Start or leave out the viewing server
+      ansible.builtin.file:
+        src: "{{ '../ser5-agent-vnc.service' if agent_display_vnc | bool else omit }}"
+        dest: "{{ display_units }}/ser5-agent-display.service.wants/ser5-agent-vnc.service"
+        state: "{{ 'link' if agent_display_vnc | bool else 'absent' }}"
+        force: true
+        follow: false
+      register: display_vnc_link
+
+    # --- Apply --------------------------------------------------------------
+    - name: Reload the agent's manager
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['daemon-reload'] }}"
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Stop the viewing server when it is switched off
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['stop', 'ser5-agent-vnc.service'] }}"
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - not (agent_display_vnc | bool)
+
+    - name: Restart the display to apply changes
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['restart', 'ser5-agent-display.service'] }}"
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - display_config is changed or display_launcher is changed
+          or display_unit_files is changed or display_vnc_link is changed
+          or vnc_password_made is changed or vnc_password_file is changed
+
+    - name: Keep the display running
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['start', 'ser5-agent-display.service'] }}"
+      register: display_start
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Read the display's log if it did not start
+      ansible.builtin.command:
+        argv:
+          - journalctl
+          - "_UID={{ restricted_uid }}"
+          - _SYSTEMD_USER_UNIT=ser5-agent-display.service
+          - -n
+          - "40"
+          - --no-pager
+          - -o
+          - cat
+      register: display_log
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - display_start.rc != 0
+
+    # Validation V4. The other backend is the fallback.
+    - name: Stop if the display did not start
+      ansible.builtin.fail:
+        msg:
+          - "The virtual display ({{ agent_display_backend }}) did not start inside the agent's sandbox."
+          - "Its last log lines follow. To use the other backend, set agent_display_backend in vars.yml and run this phase again."
+          - "{{ display_log.stdout_lines | default([]) }}"
+      when:
+        - not ansible_check_mode
+        - display_start.rc != 0
+
+    # --- Verify -------------------------------------------------------------
+    - name: Take a screenshot as the agent
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/ser5-agent-run
+          - /usr/bin/bash
+          - -c
+          - "grim - | wc -c"
+      register: display_shot
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - agent_display_backend == 'hyprland'
+
+    - name: Confirm the screenshot holds an image
+      ansible.builtin.assert:
+        that:
+          - display_shot.rc == 0
+          - (display_shot.stdout | trim | int) > 1000
+        fail_msg: >-
+          The display runs, but a screenshot taken as {{ restricted_user }}
+          failed: {{ display_shot.stdout | default('') }} {{ display_shot.stderr | default('') }}
+      when:
+        - not ansible_check_mode
+        - agent_display_backend == 'hyprland'
+
+    - name: Show where the agent's applications will open
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['show-environment'] }}"
+      register: display_env
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Report the display address
+      ansible.builtin.debug:
+        msg: "{{ display_env.stdout_lines | select('match', '^(WAYLAND_DISPLAY|DISPLAY|HYPRLAND_INSTANCE_SIGNATURE)=') | list }}"
+      when: not ansible_check_mode
+
+    - name: Record that the display phase is deployed
+      ansible.builtin.copy:
+        dest: /etc/ser5/phases/display
+        owner: root
+        group: root
+        mode: "0644"
+        content: "Deployed by playbooks/25-agent-display.yml. The sanity check tests this phase while the file exists.\n"

@@ -1,0 +1,12 @@
+# Managed by omarchy-agent-ser5 (playbooks/50-sanity-check.yml).
+#
+# Started by the pacman hook zz-ser5-sanity.hook after every transaction. The
+# delay lets an Omarchy update finish its migrations first; a second
+# transaction inside the delay simply starts the wait again.
+[Unit]
+Description=Check the ser5 hardening a few minutes after a package update
+
+[Timer]
+OnActiveSec=5min
+AccuracySec=30s
+Unit=ser5-sanity-check.service

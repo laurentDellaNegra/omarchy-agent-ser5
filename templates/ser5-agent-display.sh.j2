@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/25-agent-display.yml).
+#
+# Called by ser5-agent-display.service and ser5-agent-vnc.service, which are
+# units of the agent's own systemd manager. Not meant to be run by hand.
+#
+#   start     run the display server in the foreground
+#   ready     wait until it accepts clients, then publish its address to the
+#             agent's other units
+#   stopped   withdraw that address
+#   vnc       run the viewing server, bound to loopback
+set -euo pipefail
+
+BACKEND="{{ agent_display_backend }}"
+RESOLUTION="{{ agent_display_resolution }}"
+SOFTWARE_RENDERING="{{ agent_display_software_rendering | bool | ternary('1', '0') }}"
+VNC_PORT="{{ agent_display_vnc_port }}"
+HYPR_CONFIG=/etc/ser5/agent-display/hyprland.lua
+X_DISPLAY=":99"
+ENV_FILE="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/ser5-agent-display.env"
+PUBLISHED=(WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP)
+
+# Finds the Hyprland instance whose process is $1. Prints "<signature> <socket>".
+hyprland_instance() {
+    local pid="$1" lock lock_pid socket
+    for lock in "${XDG_RUNTIME_DIR}"/hypr/*/hyprland.lock; do
+        [[ -f "${lock}" ]] || continue
+        lock_pid=""
+        socket=""
+        { read -r lock_pid; read -r socket; } <"${lock}" || true
+        if [[ "${lock_pid}" == "${pid}" && -n "${socket:-}" ]]; then
+            printf '%s %s\n' "$(basename "$(dirname "${lock}")")" "${socket}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+publish() {
+    systemctl --user set-environment "$@"
+    printf '%s\n' "$@" >"${ENV_FILE}"
+}
+
+case "${1:-}" in
+    start)
+        # A previous run may have left its address in the manager's environment.
+        unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+        if [[ "${SOFTWARE_RENDERING}" == "1" ]]; then
+            export LIBGL_ALWAYS_SOFTWARE=1
+        fi
+        case "${BACKEND}" in
+            hyprland)
+                export HYPRLAND_HEADLESS_ONLY=1
+                export XDG_SESSION_TYPE=wayland
+                export XDG_CURRENT_DESKTOP=Hyprland
+                exec Hyprland --config "${HYPR_CONFIG}"
+                ;;
+            xvfb)
+                exec Xvfb "${X_DISPLAY}" -screen 0 "${RESOLUTION}x24" -nolisten tcp
+                ;;
+            *)
+                echo "Unknown display backend: ${BACKEND}" >&2
+                exit 64
+                ;;
+        esac
+        ;;
+
+    ready)
+        deadline=$((SECONDS + 40))
+        case "${BACKEND}" in
+            hyprland)
+                instance=""
+                until instance="$(hyprland_instance "${MAINPID:?MAINPID is not set}")"; do
+                    if ((SECONDS >= deadline)); then
+                        echo "Hyprland did not create its instance directory in time." >&2
+                        exit 1
+                    fi
+                    sleep 0.5
+                done
+                read -r signature socket <<<"${instance}"
+                export HYPRLAND_INSTANCE_SIGNATURE="${signature}"
+                until hyprctl version >/dev/null 2>&1; do
+                    if ((SECONDS >= deadline)); then
+                        echo "Hyprland does not answer hyprctl." >&2
+                        exit 1
+                    fi
+                    sleep 0.5
+                done
+                # With only the headless backend there may be no screen yet.
+                screens="$(hyprctl monitors all | awk '$1 == "Monitor" && $2 != "FALLBACK" { n++ } END { print n + 0 }')"
+                if [[ "${screens}" -eq 0 ]]; then
+                    hyprctl output create headless SER5-1
+                fi
+                publish "WAYLAND_DISPLAY=${socket}" \
+                    "HYPRLAND_INSTANCE_SIGNATURE=${signature}" \
+                    XDG_SESSION_TYPE=wayland \
+                    XDG_CURRENT_DESKTOP=Hyprland
+                ;;
+            xvfb)
+                until [[ -S "/tmp/.X11-unix/X${X_DISPLAY#:}" ]]; do
+                    if ((SECONDS >= deadline)); then
+                        echo "Xvfb did not open its socket in time." >&2
+                        exit 1
+                    fi
+                    sleep 0.5
+                done
+                publish "DISPLAY=${X_DISPLAY}" XDG_SESSION_TYPE=x11
+                ;;
+        esac
+        ;;
+
+    stopped)
+        systemctl --user unset-environment "${PUBLISHED[@]}" || true
+        rm -f "${ENV_FILE}"
+        ;;
+
+    vnc)
+        case "${BACKEND}" in
+            hyprland) exec wayvnc 127.0.0.1 "${VNC_PORT}" ;;
+            xvfb) exec x11vnc -display "${X_DISPLAY}" -localhost -rfbport "${VNC_PORT}" -forever -shared -passwdfile /etc/ser5/agent-vnc/password -quiet ;;
+        esac
+        ;;
+
+    *)
+        echo "Usage: $0 start|ready|stopped|vnc" >&2
+        exit 64
+        ;;
+esac

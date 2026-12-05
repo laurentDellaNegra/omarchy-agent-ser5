@@ -1,0 +1,436 @@
+---
+# Phase 4 — Mullvad, and the firewall table of this repository.
+#
+# Order matters here, because the deployment itself arrives over LAN SSH:
+#   1. the table inet ser5 is loaded (it never blocks the admin);
+#   2. Mullvad's control socket is restricted before any account is entered;
+#   3. LAN sharing is switched on and read back before the tunnel connects;
+#   4. lockdown is switched on only after the tunnel is up and LAN SSH still
+#      answers.
+#
+# There is no --check mode: nothing here can be simulated before the package
+# is installed. The account number comes from the environment variable
+# MULLVAD_ACCOUNT_NUMBER, which deploy.sh asks for; it is never written to a
+# file by this playbook.
+
+- name: Mullvad VPN
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    mullvad_account_number: "{{ lookup('env', 'MULLVAD_ACCOUNT_NUMBER') }}"
+    mullvad_dropin_dir: /etc/systemd/system/mullvad-daemon.service.d
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Refuse a dry run
+      ansible.builtin.assert:
+        that: not ansible_check_mode
+        fail_msg: "The VPN phase has no dry run."
+
+    - name: Require the finished SSH move
+      ansible.builtin.assert:
+        that: (ansible_port | int) == (ssh_port | int)
+        fail_msg: "Run this phase through port {{ ssh_port }}, after the second core run."
+
+    - name: Require the agent phase
+      ansible.builtin.stat:
+        path: /etc/ser5/phases/agent
+      register: vpn_agent_marker
+
+    - name: Stop if the agent user is not set up
+      ansible.builtin.assert:
+        that: vpn_agent_marker.stat.exists
+        fail_msg: "Run ./deploy.sh agent first: this phase tests the VPN as {{ restricted_user }}."
+
+    # --- IPv6 ---------------------------------------------------------------
+    # Loopback keeps IPv6 so that programs binding to ::1 still start.
+    - name: Switch IPv6 off outside loopback
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-zz-ser5-ipv6.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/30-vpn.yml).
+          # All traffic leaves through an IPv4 tunnel; IPv6 would be a way around it.
+          net.ipv6.conf.all.disable_ipv6 = 1
+          net.ipv6.conf.default.disable_ipv6 = 1
+          net.ipv6.conf.lo.disable_ipv6 = 0
+      when: disable_ipv6 | bool
+      notify: Apply sysctl
+
+    - name: Apply the IPv6 setting now
+      ansible.builtin.meta: flush_handlers
+
+    # The sysctl file is not enough. NetworkManager writes disable_ipv6=0 for
+    # every interface it brings up, unless the connection profile says
+    # "disabled", and it has no machine-wide default for that setting. So each
+    # Wi-Fi and cable profile is set. A profile added later (another Wi-Fi
+    # network) needs this phase run again; the sanity check fails until then.
+    - name: Switch IPv6 off in every NetworkManager profile
+      ansible.builtin.shell:
+        cmd: |
+          command -v nmcli >/dev/null || exit 0
+          changed=0
+          while IFS=: read -r uuid type; do
+            case "${type}" in
+              802-11-wireless|802-3-ethernet) ;;
+              *) continue ;;
+            esac
+            [[ "$(nmcli -g ipv6.method connection show "${uuid}")" == "disabled" ]] && continue
+            nmcli connection modify "${uuid}" ipv6.method disabled || exit 1
+            changed=1
+          done < <(nmcli -t -f UUID,TYPE connection show)
+          [[ "${changed}" -eq 0 ]] || echo changed
+        executable: /bin/bash
+      register: vpn_nm_ipv6
+      changed_when: "'changed' in vpn_nm_ipv6.stdout"
+      when: disable_ipv6 | bool
+
+    # A changed profile takes effect the next time NetworkManager brings the
+    # interface up. Until then, the interfaces that have IPv6 lose it here.
+    - name: Switch IPv6 off on the interfaces that still have it
+      ansible.builtin.shell:
+        cmd: |
+          changed=0
+          for conf in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            name="$(basename "$(dirname "${conf}")")"
+            case "${name}" in all|default|lo) continue ;; esac
+            [[ "$(cat "${conf}")" == "1" ]] && continue
+            echo 1 > "${conf}" || exit 1
+            changed=1
+          done
+          [[ "${changed}" -eq 0 ]] || echo changed
+        executable: /bin/bash
+      register: vpn_ipv6_now
+      changed_when: "'changed' in vpn_ipv6_now.stdout"
+      when: disable_ipv6 | bool
+
+    # --- Packages -----------------------------------------------------------
+    - name: Install Mullvad
+      community.general.pacman:
+        name: "{{ vpn_packages }}"
+        state: present
+        update_cache: false
+
+    # --- The table of this repository ---------------------------------------
+    - name: Create the configuration directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/ser5
+        - /etc/ser5/phases
+        - "{{ mullvad_dropin_dir }}"
+        - /etc/pacman.d/hooks
+
+    - name: Install the firewall table
+      ansible.builtin.template:
+        src: ../templates/ser5.nft.j2
+        dest: /etc/ser5/ser5.nft
+        owner: root
+        group: root
+        mode: "0644"
+        validate: "nft -c -f %s"
+      register: vpn_table
+
+    - name: Install the unit that loads it
+      ansible.builtin.template:
+        src: ../templates/ser5-firewall.service.j2
+        dest: /etc/systemd/system/ser5-firewall.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: vpn_table_unit
+
+    - name: Reload systemd for the firewall unit
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: vpn_table_unit is changed
+
+    - name: Load the table at every boot
+      ansible.builtin.systemd:
+        name: ser5-firewall.service
+        enabled: true
+        state: started
+
+    - name: Load a changed table
+      ansible.builtin.systemd:
+        name: ser5-firewall.service
+        state: reloaded
+      when: vpn_table is changed
+
+    - name: Confirm the table is loaded
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, ser5]
+      changed_when: false
+
+    # nftables.service would flush every table when stopped.
+    - name: Keep the stock nftables service off
+      ansible.builtin.systemd:
+        name: nftables.service
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    # --- Mullvad's control socket (audit M1) --------------------------------
+    - name: Restrict Mullvad's control socket to the admin group
+      ansible.builtin.copy:
+        dest: "{{ mullvad_dropin_dir }}/10-ser5-socket-group.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/30-vpn.yml).
+          # Without this, every local user can read the account number and
+          # switch the VPN or its lockdown off.
+          [Service]
+          Environment=MULLVAD_MANAGEMENT_SOCKET_GROUP={{ mullvad_socket_group }}
+      register: vpn_socket_dropin
+
+    - name: Reload systemd for the Mullvad drop-in
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: vpn_socket_dropin is changed
+
+    - name: Restart Mullvad to apply the socket group
+      ansible.builtin.systemd:
+        name: mullvad-daemon.service
+        state: restarted
+      when: vpn_socket_dropin is changed
+
+    - name: Start Mullvad at every boot
+      ansible.builtin.systemd:
+        name: mullvad-daemon.service
+        enabled: true
+        state: started
+
+    - name: Look for Mullvad's early-boot blocking unit
+      ansible.builtin.command:
+        argv: [systemctl, list-unit-files, --no-legend, --no-pager, mullvad-early-boot-blocking.service]
+      register: vpn_early_boot
+      changed_when: false
+      failed_when: false
+
+    - name: Keep traffic blocked until Mullvad is up at boot
+      ansible.builtin.systemd:
+        name: mullvad-early-boot-blocking.service
+        enabled: true
+      when: vpn_early_boot.stdout | trim | length > 0
+
+    # mullvad-exclude is setuid root and lets its caller leave the tunnel.
+    # Nothing here uses it.
+    - name: Check for mullvad-exclude
+      ansible.builtin.stat:
+        path: /usr/bin/mullvad-exclude
+      register: vpn_exclude
+
+    - name: Restrict mullvad-exclude to the admin group
+      ansible.builtin.file:
+        path: /usr/bin/mullvad-exclude
+        owner: root
+        group: "{{ mullvad_socket_group }}"
+        mode: "4750"
+      when: vpn_exclude.stat.exists
+
+    - name: Keep it restricted after package upgrades
+      ansible.builtin.copy:
+        dest: /etc/pacman.d/hooks/ser5-mullvad-exclude.hook
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by omarchy-agent-ser5 (playbooks/30-vpn.yml).
+          [Trigger]
+          Operation = Install
+          Operation = Upgrade
+          Type = Path
+          Target = usr/bin/mullvad-exclude
+
+          [Action]
+          Description = Restricting mullvad-exclude to {{ mullvad_socket_group }}...
+          When = PostTransaction
+          Exec = /usr/bin/sh -c 'chown root:{{ mullvad_socket_group }} /usr/bin/mullvad-exclude && chmod 4750 /usr/bin/mullvad-exclude'
+
+    - name: Wait for the Mullvad daemon
+      ansible.builtin.command:
+        argv: [mullvad, status]
+      register: vpn_daemon
+      changed_when: false
+      retries: 30
+      delay: 2
+      until: vpn_daemon.rc == 0
+
+    # Validation V2. Without a restricted socket this phase does not ship.
+    - name: Try Mullvad's control socket as the agent
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, mullvad, status]
+      register: vpn_agent_socket
+      changed_when: false
+      failed_when: false
+
+    - name: Stop if the agent can reach the control socket
+      ansible.builtin.assert:
+        that: vpn_agent_socket.rc != 0
+        fail_msg: >-
+          {{ restricted_user }} can talk to the Mullvad daemon, so the socket
+          group is not honoured by this Mullvad version. No account was entered
+          and lockdown was not changed. This is validation V2 failing.
+
+    # --- Account ------------------------------------------------------------
+    - name: Read the Mullvad login state
+      ansible.builtin.command:
+        argv: [mullvad, account, get]
+      register: vpn_account
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Work out whether a login is needed
+      ansible.builtin.set_fact:
+        vpn_logged_in: "{{ vpn_account.rc == 0 and 'not logged in' not in (vpn_account.stdout | lower) }}"
+      no_log: true
+
+    - name: Stop if there is no login and no account number
+      ansible.builtin.assert:
+        that: vpn_logged_in | bool or mullvad_account_number | length > 0
+        fail_msg: >-
+          Mullvad is not logged in and no account number was given. Run
+          ./deploy.sh vpn again and enter the number when asked.
+
+    - name: Log in to Mullvad
+      ansible.builtin.command:
+        argv: [mullvad, account, login, "{{ mullvad_account_number }}"]
+      changed_when: true
+      no_log: true
+      when:
+        - not (vpn_logged_in | bool)
+        - mullvad_account_number | length > 0
+
+    # --- Settings that keep the admin connected -----------------------------
+    - name: Allow the local network through Mullvad
+      ansible.builtin.command:
+        argv: [mullvad, lan, set, allow]
+      changed_when: false
+
+    - name: Read the local network setting back
+      ansible.builtin.command:
+        argv: [mullvad, lan, get]
+      register: vpn_lan
+      changed_when: false
+
+    - name: Refuse to connect without local network access
+      ansible.builtin.assert:
+        that: (vpn_lan.stdout | lower) is search('allow')
+        fail_msg: >-
+          Mullvad did not confirm local network access ({{ vpn_lan.stdout }}).
+          Connecting now could cut this SSH session, so nothing was connected.
+
+    - name: Use Mullvad's own DNS
+      ansible.builtin.command:
+        argv: [mullvad, dns, set, default]
+      changed_when: false
+
+    # --- Connect, verify, then lock down ------------------------------------
+    - name: Connect
+      ansible.builtin.command:
+        argv: [mullvad, connect]
+      changed_when: false
+
+    - name: Wait for the tunnel
+      ansible.builtin.command:
+        argv: [mullvad, status]
+      register: vpn_status
+      changed_when: false
+      retries: 30
+      delay: 2
+      until: vpn_status.stdout is match('Connected')
+
+    - name: Confirm LAN SSH still answers from the Mac
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ ssh_port }}"
+        timeout: 20
+      delegate_to: localhost
+      become: false
+
+    - name: Connect automatically at boot
+      ansible.builtin.command:
+        argv: [mullvad, auto-connect, set, "on"]
+      changed_when: false
+
+    - name: Block traffic whenever the tunnel is down
+      ansible.builtin.command:
+        argv: [mullvad, lockdown-mode, set, "on"]
+      changed_when: false
+
+    - name: Read both settings back
+      ansible.builtin.command:
+        argv: "{{ ['mullvad'] + item + ['get'] }}"
+      loop:
+        - [auto-connect]
+        - [lockdown-mode]
+      register: vpn_settings
+      changed_when: false
+
+    - name: Confirm auto-connect and lockdown are on
+      ansible.builtin.assert:
+        that: (item.stdout | trim | lower) is search(':[ \t]*on$')
+        fail_msg: "{{ item.item | join(' ') }} is not on: {{ item.stdout }}"
+        quiet: true
+      loop: "{{ vpn_settings.results }}"
+      loop_control:
+        label: "{{ item.item | join(' ') }}"
+
+    # --- Where traffic leaves from ------------------------------------------
+    - name: Check the exit of the machine itself
+      ansible.builtin.command:
+        argv: [curl, --silent, --show-error, --max-time, "15", "{{ vpn_check_url }}"]
+      register: vpn_exit_root
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: vpn_exit_root.rc == 0
+
+    - name: Check the exit of the agent
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, curl, --silent, --show-error, --max-time, "15", "{{ vpn_check_url }}"]
+      register: vpn_exit_agent
+      changed_when: false
+      failed_when: false
+
+    - name: Confirm both leave through Mullvad
+      ansible.builtin.assert:
+        that:
+          - vpn_check_expect in vpn_exit_root.stdout
+          - vpn_check_expect in vpn_exit_agent.stdout
+        fail_msg:
+          - "Traffic does not leave through Mullvad for both accounts."
+          - "machine: {{ vpn_exit_root.stdout }}"
+          - "{{ restricted_user }}: {{ vpn_exit_agent.stdout }} {{ vpn_exit_agent.stderr }}"
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg:
+          - "{{ vpn_status.stdout_lines | first }}"
+          - "machine: {{ vpn_exit_root.stdout | trim }}"
+          - "{{ restricted_user }}: {{ vpn_exit_agent.stdout | trim }}"
+
+    - name: Record that the VPN phase is deployed
+      ansible.builtin.copy:
+        dest: /etc/ser5/phases/vpn
+        owner: root
+        group: root
+        mode: "0644"
+        content: "Deployed by playbooks/30-vpn.yml. The sanity check tests this phase while the file exists.\n"
+
+  handlers:
+    - name: Apply sysctl
+      ansible.builtin.command:
+        cmd: sysctl --system
+      changed_when: true

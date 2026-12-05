@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+#
+# Lists pending package updates and installed packages with known
+# vulnerabilities. It installs nothing: updates stay a manual `omarchy update`.
+# Run by ser5-update-report.timer as an unprivileged, sandboxed service.
+set -uo pipefail
+
+out="${STATE_DIRECTORY:-/tmp}/latest.txt"
+
+report() {
+    printf 'ser5 update report, %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')"
+
+    printf '\n== Pending updates ==\n'
+    if command -v checkupdates >/dev/null 2>&1; then
+        updates="$(checkupdates 2>&1)"
+        case $? in
+            0) printf '%s\n\n%s package(s) can be updated\n' "$updates" "$(wc -l <<<"$updates")" ;;
+            2) printf 'none\n' ;;
+            *) printf 'checkupdates failed:\n%s\n' "$updates" ;;
+        esac
+    else
+        printf 'checkupdates is not installed (package pacman-contrib)\n'
+    fi
+
+    printf '\n== Installed packages with known vulnerabilities ==\n'
+    if command -v arch-audit >/dev/null 2>&1; then
+        audit="$(arch-audit 2>&1)" || true
+        printf '%s\n' "${audit:-none}"
+    else
+        printf 'arch-audit is not installed\n'
+    fi
+}
+
+report | tee "$out"

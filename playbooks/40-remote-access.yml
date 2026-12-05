@@ -1,0 +1,340 @@
+---
+# Phase 5 — Tailscale through Mullvad's lockdown.
+#
+# tailscaled is installed as shipped: no mullvad-exclude wrapper and no
+# drop-in. What carries its traffic through the kill switch is the fixed rule
+# in inet ser5 (playbooks/30-vpn.yml) that matches Tailscale's own packet mark.
+#
+# The auth key comes from the environment variable TAILSCALE_AUTH_KEY, which
+# deploy.sh asks for. It is handed to tailscale through a root-only file in
+# /run that is removed straight away. Leave it empty when the node is already
+# logged in.
+#
+# There is no --check mode.
+
+- name: Remote access over Tailscale
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    tailscale_auth_key: "{{ lookup('env', 'TAILSCALE_AUTH_KEY') }}"
+    tailscale_key_file: /run/ser5-tailscale-authkey
+    tailscale_up_timeout: 90s
+    tailscale_first_login:
+      - "--hostname={{ tailscale_hostname }}"
+      - "--advertise-tags={{ tailscale_tag }}"
+      - --accept-dns=false
+      - --accept-routes=false
+      - --ssh=false
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Refuse a dry run
+      ansible.builtin.assert:
+        that: not ansible_check_mode
+        fail_msg: "The Tailscale phase has no dry run."
+
+    - name: Require the VPN phase
+      ansible.builtin.stat:
+        path: /etc/ser5/phases/vpn
+      register: ra_vpn_marker
+
+    - name: Stop if Mullvad is not set up
+      ansible.builtin.assert:
+        that: ra_vpn_marker.stat.exists
+        fail_msg: "Run ./deploy.sh vpn first: Tailscale here relies on the table it loads."
+
+    - name: Confirm the firewall table is loaded
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, ser5]
+      changed_when: false
+
+    # --- Install ------------------------------------------------------------
+    - name: Install Tailscale
+      community.general.pacman:
+        name: "{{ tailscale_packages }}"
+        state: present
+        update_cache: false
+
+    - name: Create the log directory
+      ansible.builtin.file:
+        path: /var/log/ser5
+        state: directory
+        owner: root
+        group: wheel
+        mode: "0750"
+
+    - name: Start tailscaled at every boot
+      ansible.builtin.systemd:
+        name: tailscaled.service
+        enabled: true
+        state: started
+
+    # --- Login --------------------------------------------------------------
+    - name: Wait for a settled Tailscale state
+      ansible.builtin.command:
+        argv: [tailscale, status, --json]
+      register: ra_status
+      changed_when: false
+      failed_when: false
+      retries: 15
+      delay: 2
+      until: >-
+        (ra_status.stdout | regex_search('"BackendState"\s*:\s*"(Running|Stopped|NeedsLogin|NeedsMachineAuth)"'))
+        is not none
+
+    - name: Remember the Tailscale state
+      ansible.builtin.set_fact:
+        ra_backend: "{{ (ra_status.stdout | from_json).BackendState | default('Unknown') if ra_status.rc == 0 else 'Unknown' }}"
+
+    - name: Stop if a login is needed and no key was given
+      ansible.builtin.fail:
+        msg:
+          - "Tailscale needs a login and no auth key was given."
+          - "Either run ./deploy.sh tailscale again and enter a key tagged {{ tailscale_tag }},"
+          - "or log in by hand ON THE SER5 and then run the phase again:"
+          - "  sudo tailscale up {{ tailscale_first_login | join(' ') }}"
+      when:
+        - ra_backend in ['NeedsLogin', 'Unknown']
+        - tailscale_auth_key | length == 0
+
+    - name: Log in with the auth key
+      when:
+        - ra_backend != 'Running'
+        - tailscale_auth_key | length > 0
+      block:
+        - name: Hand the key to tailscale through a root-only file
+          ansible.builtin.copy:
+            dest: "{{ tailscale_key_file }}"
+            content: "{{ tailscale_auth_key }}\n"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+
+        # --timeout: without it, tailscale up waits for ever when tailscaled
+        # cannot reach the tailnet, and the diagnosis below never runs. A
+        # failure here is reported there, with what tailscale said.
+        - name: Join the tailnet
+          ansible.builtin.command:
+            argv: "{{ ['tailscale', 'up', '--timeout=' ~ tailscale_up_timeout, '--auth-key=file:' ~ tailscale_key_file] + tailscale_first_login }}"
+          register: ra_join
+          changed_when: true
+          failed_when: false
+      always:
+        - name: Remove the key file
+          ansible.builtin.file:
+            path: "{{ tailscale_key_file }}"
+            state: absent
+
+    # An answer from the tailnet, even a refusal, means the traffic got
+    # through Mullvad's lockdown: this is not validation V3 failing.
+    - name: Stop if the tailnet refused the login
+      ansible.builtin.fail:
+        msg:
+          - "The tailnet refused the login: {{ ra_join.stderr | default('') | trim }}"
+          - "tailscaled did reach the tailnet through Mullvad's lockdown; the refusal is about the key or the tag."
+          - "In the Tailscale admin console: Access controls must define {{ tailscale_tag }} under tagOwners, and the auth key must be generated with that tag (Settings, Keys)."
+          - "Then generate a new key and run ./deploy.sh tailscale again."
+      when:
+        - ra_join.rc is defined
+        - ra_join.rc != 0
+        - "'timeout' not in (ra_join.stderr | default('') | lower)"
+
+    - name: Reconnect a node that is logged in but stopped
+      ansible.builtin.command:
+        argv: [tailscale, up, "--timeout={{ tailscale_up_timeout }}"]
+      register: ra_reconnect
+      changed_when: true
+      failed_when: false
+      when:
+        - ra_backend == 'Stopped'
+        - tailscale_auth_key | length == 0
+
+    # Reaching "Running" and "Online" under lockdown is validation V3: the
+    # control connection only works if the marks carry tailscaled's traffic.
+    - name: Wait for the node to be online
+      ansible.builtin.command:
+        argv: [tailscale, status, --json]
+      register: ra_online
+      changed_when: false
+      failed_when: false
+      retries: 30
+      delay: 2
+      until:
+        - ra_online.rc == 0
+        - (ra_online.stdout | from_json).BackendState | default('') == 'Running'
+        - (ra_online.stdout | from_json).Self.Online | default(false)
+
+    - name: Work out whether the node is online
+      ansible.builtin.set_fact:
+        ra_is_online: >-
+          {{ ra_online.rc == 0
+             and (ra_online.stdout | from_json).BackendState | default('') == 'Running'
+             and ((ra_online.stdout | from_json).Self.Online | default(false)) }}
+
+    - name: Collect routing and firewall state for the diagnosis
+      ansible.builtin.shell:
+        cmd: |
+          echo "--- ip rule"; ip rule
+          echo "--- mullvad status"; mullvad status
+          echo "--- inet ser5 output_route"; nft list chain inet ser5 output_route
+          echo "--- tailscaled, last lines"; journalctl -u tailscaled -n 15 --no-pager -o cat
+        executable: /bin/bash
+      register: ra_diagnosis
+      changed_when: false
+      failed_when: false
+      when: not (ra_is_online | bool)
+
+    - name: Stop if the node did not come online
+      ansible.builtin.fail:
+        msg:
+          - "tailscaled did not reach the tailnet through Mullvad's lockdown. This is validation V3 failing,"
+          - "unless tailscale refused the login itself (a wrong or used key, a tag the policy does not allow):"
+          - "tailscale up said: {{ (ra_join.stderr | default('', true)) or (ra_reconnect.stderr | default('', true)) or 'nothing' }}"
+          - "{{ ra_diagnosis.stdout_lines | default([]) }}"
+      when: not (ra_is_online | bool)
+
+    # --- Preferences --------------------------------------------------------
+    - name: Set the preferences this design relies on
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - set
+          - "--hostname={{ tailscale_hostname }}"
+          - --accept-dns=false
+          - --accept-routes=false
+          - --ssh=false
+          - --operator=
+      changed_when: false
+
+    - name: Read the preferences back
+      ansible.builtin.command:
+        argv: [tailscale, debug, prefs]
+      register: ra_prefs
+      changed_when: false
+
+    - name: Confirm the preferences
+      ansible.builtin.assert:
+        that:
+          - not (ra_prefs_json.CorpDNS | default(true))
+          - not (ra_prefs_json.RouteAll | default(true))
+          - not (ra_prefs_json.RunSSH | default(true))
+          - (ra_prefs_json.OperatorUser | default('')) == ''
+          - (ra_prefs_json.Hostname | default('')) == tailscale_hostname
+        fail_msg: "Tailscale preferences did not take effect."
+      vars:
+        ra_prefs_json: "{{ ra_prefs.stdout | from_json }}"
+
+    - name: Read the node's own entry
+      ansible.builtin.command:
+        argv: [tailscale, status, --json]
+      register: ra_self
+      changed_when: false
+
+    # An untagged node drops off the tailnet when its key expires.
+    - name: Confirm the node carries its tag
+      ansible.builtin.assert:
+        that: tailscale_tag in ((ra_self.stdout | from_json).Self.Tags | default([]))
+        fail_msg: >-
+          The node is on the tailnet without {{ tailscale_tag }}, so its key
+          will expire. In the Tailscale admin console, give this machine that
+          tag (or remove it and log in again with a tagged key), then run the
+          phase again.
+
+    # The fixed rule matches this mark. If Tailscale ever changes it, stop here.
+    - name: Read the routing rules
+      ansible.builtin.command:
+        argv: [ip, rule]
+      register: ra_rules
+      changed_when: false
+
+    - name: Confirm tailscaled still uses the mark the firewall matches
+      ansible.builtin.assert:
+        that: ra_rules.stdout is search('fwmark 0x80000/0xff0000')
+        fail_msg: >-
+          No routing rule mentions Tailscale's packet mark 0x80000/0xff0000.
+          The rule in inet ser5 depends on it; see PLAN.md section 4.4.
+
+    # --- Host firewall ------------------------------------------------------
+    - name: Remove any broad rule on the tailnet interface
+      community.general.ufw:
+        rule: allow
+        interface: "{{ tailscale_interface }}"
+        direction: in
+        delete: true
+
+    - name: Accept SSH on the tailnet interface
+      community.general.ufw:
+        rule: allow
+        interface: "{{ tailscale_interface }}"
+        direction: in
+        port: "{{ ssh_port }}"
+        proto: tcp
+        comment: ser5-ssh-tailnet
+
+    # --- Watchdog -----------------------------------------------------------
+    - name: Install the watchdog script
+      ansible.builtin.template:
+        src: ../templates/ser5-net-watchdog.sh.j2
+        dest: /usr/local/sbin/ser5-net-watchdog
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "bash -n %s"
+
+    - name: Install the watchdog units
+      ansible.builtin.template:
+        src: "../templates/ser5-net-watchdog.{{ item }}.j2"
+        dest: "/etc/systemd/system/ser5-net-watchdog.{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - service
+        - timer
+      register: ra_watchdog_units
+
+    - name: Reload systemd for the watchdog
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: ra_watchdog_units is changed
+
+    - name: Run the watchdog every two minutes
+      ansible.builtin.systemd:
+        name: ser5-net-watchdog.timer
+        enabled: true
+        state: started
+
+    # --- What the admin needs next ------------------------------------------
+    - name: Read the tailnet address
+      ansible.builtin.command:
+        argv: [tailscale, ip, "-4"]
+      register: ra_ip
+      changed_when: false
+
+    - name: Read the SSH host key fingerprints
+      ansible.builtin.shell:
+        cmd: for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done
+        executable: /bin/bash
+      register: ra_host_keys
+      changed_when: false
+
+    - name: Show what to verify
+      ansible.builtin.debug:
+        msg:
+          - "Tailnet name: {{ (ra_self.stdout | from_json).Self.DNSName | default(tailscale_hostname) }}"
+          - "Tailnet address: {{ ra_ip.stdout | trim }}"
+          - "SSH host keys of this machine; compare before trusting them on the Mac:"
+          - "{{ ra_host_keys.stdout_lines }}"
+          - "Routing rules now:"
+          - "{{ ra_rules.stdout_lines }}"
+
+    - name: Record that the Tailscale phase is deployed
+      ansible.builtin.copy:
+        dest: /etc/ser5/phases/tailscale
+        owner: root
+        group: root
+        mode: "0644"
+        content: "Deployed by playbooks/40-remote-access.yml. The sanity check tests this phase while the file exists.\n"

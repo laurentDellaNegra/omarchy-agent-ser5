@@ -1,0 +1,5 @@
+# Managed by omarchy-agent-ser5 (playbooks/10-system-hardening.yml).
+# Named to sort after 99-omarchy-sysctl.conf, so these values win.
+{% for key, value in sysctl_hardening | dictsort %}
+{{ key }} = {{ value }}
+{% endfor %}

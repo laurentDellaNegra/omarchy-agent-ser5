@@ -1,0 +1,12 @@
+// Managed by omarchy-agent-ser5 (playbooks/20-agent-user.yml).
+//
+// Every polkit action requested by the restricted user is refused, so it
+// cannot reboot, change the network, mount drives or install packages, and
+// pkexec never reaches a password prompt for the admin's account.
+// The file name sorts first: the first rule to return a result decides.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "{{ restricted_user }}") {
+        polkit.log("ser5-agent-deny action=" + action.id);
+        return polkit.Result.NO;
+    }
+});

@@ -1,0 +1,12 @@
+# Managed by omarchy-agent-ser5 (playbooks/50-sanity-check.yml).
+#
+# The report of the last run is kept in /var/log/ser5/sanity-latest.txt. A
+# failing check makes this unit fail, so it shows in: systemctl --failed
+[Unit]
+Description=Check that the ser5 hardening still holds
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/local/sbin/ser5-sanity-check --notify > /var/log/ser5/sanity-latest.txt 2>&1'
