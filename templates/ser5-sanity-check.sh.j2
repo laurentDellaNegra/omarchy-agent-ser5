@@ -26,7 +26,7 @@ RESTRICTED_USER="{{ restricted_user }}"
 RESTRICTED_UID="{{ restricted_uid }}"
 AGENT_BLOCKED=({% for cidr in agent_blocked_ipv4 + agent_blocked_ipv6 %}"{{ cidr }}" {% endfor %})
 SANDBOX_EXPECTED=({% for key, value in agent_sandbox | dictsort %}"{{ key }}={{ value }}" {% endfor %})
-SANDBOX_STANDARD=(NoNewPrivileges PrivateTmp ProtectProc ProtectKernelLogs ProtectKernelModules RestrictSUIDSGID LimitCORE)
+SANDBOX_STANDARD=(NoNewPrivileges PrivateTmp ProtectProc ProtectKernelModules LimitCORE)
 AGENT_HIDDEN=({% for path in agent_inaccessible_paths %}"{{ path }}" {% endfor %})
 VNC_PORT="{{ agent_display_vnc_port }}"
 MULLVAD_GROUP="{{ mullvad_socket_group }}"
@@ -43,6 +43,12 @@ AUDIT_NUM_LOGS="{{ agent_audit_num_logs }}"
 JOURNAL_MAX="{{ journal_max_use }}"
 NOTIFY_MAX_MB="{{ agent_notify_max_mb }}"
 NOTIFY_KEEP="{{ agent_notify_keep }}"
+CLAUDE_WORKDIR="{{ claude_code_workdir }}"
+CLAUDE_SETTINGS_EXPECTED='{{ claude_code_managed_settings | to_json }}'
+CLAUDE_MCP_EXPECTED='{{ {"mcpServers": claude_code_mcp_servers} | to_json }}'
+PLAYWRIGHT_VERSION="{{ claude_code_playwright_version }}"
+PLAYWRIGHT_DIR="{{ claude_code_playwright_dir }}"
+PLAYWRIGHT_CONFIG_EXPECTED='{{ claude_code_playwright_config | to_json }}'
 
 # Unique to this run, so its probes can be told apart in the notification log.
 RUN_ID="$(date +%s)-$$"
@@ -80,6 +86,11 @@ grep_all() {
 }
 
 phase_on() { [[ -e "/etc/ser5/phases/$1" ]]; }
+
+# same_json <file> <text>: true when the file holds the same JSON value.
+same_json() {
+    python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])) == json.loads(sys.argv[2]) else 1)' "$1" "$2" 2>/dev/null
+}
 
 # Runs a command as the restricted user, inside its sandbox.
 as_agent() { timeout 40 /usr/local/sbin/ser5-agent-run "$@" </dev/null; }
@@ -531,9 +542,14 @@ if phase_on agent; then
     # From Omarchy 4.6 the agent CLIs are pacman packages: installed for the
     # whole machine, so ${RESTRICTED_USER} can run them too.
     AGENT_CLI_PACKAGES=({% for package in agent_cli_packages %}{{ package }} {% endfor %})
-    INSTALLED_CLIS="$(pacman -Qq "${AGENT_CLI_PACKAGES[@]}" 2>/dev/null | paste -sd' ')"
+    # The one Phase 8 installs on purpose is tested in its own section.
+    EXPECTED_CLI="none"
+    if phase_on claude; then EXPECTED_CLI="claude-code"; fi
+    INSTALLED_CLIS="$(pacman -Qq "${AGENT_CLI_PACKAGES[@]}" 2>/dev/null | grep -vx "${EXPECTED_CLI}" | paste -sd' ')"
     if [[ -n "${INSTALLED_CLIS}" ]]; then
         warn "agent CLIs installed for every user, ${RESTRICTED_USER} included: ${INSTALLED_CLIS}"
+    elif phase_on claude; then
+        pass "no agent CLI from Omarchy's list is installed, other than claude-code"
     else
         pass "no agent CLI from Omarchy's list is installed"
     fi
@@ -890,6 +906,149 @@ if phase_on monitor; then
     if [[ -n "${REAL_NOTIFICATIONS}" ]]; then
         printf '         Latest notifications outside sanity runs (sudo ser5-agent-report for all):\n'
         sed 's/^/         /' <<<"${REAL_NOTIFICATIONS}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+if phase_on claude; then
+    section "Claude Code"
+    CLAUDE_HOME="$(getent passwd "${RESTRICTED_USER}" | cut -d: -f6)"
+    CLAUDE_SETTINGS=/etc/claude-code/managed-settings.json
+    CLAUDE_UNIT=ser5-claude-remote.service
+
+    CLAUDE_VERSION="$(pacman -Q claude-code 2>/dev/null | awk '{ print $2 }')"
+    if [[ -n "${CLAUDE_VERSION}" ]]; then
+        pass "claude-code ${CLAUDE_VERSION} is installed from its package"
+    else
+        fail "the claude-code package is not installed"
+    fi
+    if [[ "$(stat -c '%a %U:%G' /usr/bin/claude 2>/dev/null)" == "755 root:root" ]]; then
+        pass "/usr/bin/claude belongs to root"
+    else
+        fail "/usr/bin/claude is $(stat -c '%a %U:%G' /usr/bin/claude 2>/dev/null || echo missing), expected 755 root:root"
+    fi
+    # A copy in the home would be one the agent can replace, and one that
+    # updates itself.
+    CLAUDE_OWN_COPY="$(ls -d "${CLAUDE_HOME}/.local/bin/claude" "${CLAUDE_HOME}/.local/share/claude/versions" 2>/dev/null | paste -sd' ')"
+    if [[ -z "${CLAUDE_OWN_COPY}" ]]; then
+        pass "${RESTRICTED_USER} has no copy of Claude Code of its own"
+    else
+        warn "${RESTRICTED_USER} has its own copy of Claude Code, which it can change: ${CLAUDE_OWN_COPY}"
+    fi
+
+    if [[ "$(stat -c '%a %U:%G' /etc/claude-code 2>/dev/null)" == "755 root:root" \
+        && "$(stat -c '%a %U:%G' "${CLAUDE_SETTINGS}" 2>/dev/null)" == "644 root:root" ]]; then
+        pass "the managed settings belong to root"
+    else
+        fail "${CLAUDE_SETTINGS} or its directory is missing or not root's (expected 644 and 755, root:root)"
+    fi
+    if same_json "${CLAUDE_SETTINGS}" "${CLAUDE_SETTINGS_EXPECTED}"; then
+        pass "the managed settings are the ones in vars.yml"
+    else
+        fail "${CLAUDE_SETTINGS} differs from claude_code_managed_settings in vars.yml; run ./deploy.sh claude on the Mac"
+    fi
+    if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        agent_refused "${RESTRICTED_USER} cannot write the managed settings" /usr/bin/test -w "${CLAUDE_SETTINGS}"
+        # RestrictSUIDSGID and ProtectKernelLogs each stop this; see vars.yml.
+        if as_agent /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev /usr/bin/true >/dev/null 2>&1; then
+            pass "a bubblewrap sandbox starts for ${RESTRICTED_USER}, as Claude Code's /sandbox needs"
+        else
+            fail "no bubblewrap sandbox starts for ${RESTRICTED_USER}, so Claude Code's /sandbox cannot work; see agent_sandbox in vars.yml"
+        fi
+    fi
+
+    if [[ "$(stat -c '%a %U:%G' "/etc/systemd/user/${CLAUDE_UNIT}" 2>/dev/null)" == "644 root:root" \
+        && -L "/etc/systemd/user/default.target.wants/${CLAUDE_UNIT}" ]]; then
+        pass "the Remote Control unit belongs to root and starts with ${RESTRICTED_USER}'s manager"
+    else
+        fail "the Remote Control unit is missing, not root's, or not started with ${RESTRICTED_USER}'s manager"
+    fi
+    if [[ -d "${CLAUDE_HOME}/${CLAUDE_WORKDIR}" ]]; then
+        pass "the folder sessions start in exists: ${CLAUDE_HOME}/${CLAUDE_WORKDIR}"
+    else
+        fail "the folder sessions start in is missing: ${CLAUDE_HOME}/${CLAUDE_WORKDIR}"
+    fi
+
+    # While this file exists, its servers are the only ones Claude Code uses.
+    CLAUDE_MCP=/etc/claude-code/managed-mcp.json
+    if [[ "$(stat -c '%a %U:%G' "${CLAUDE_MCP}" 2>/dev/null)" == "644 root:root" ]] \
+        && same_json "${CLAUDE_MCP}" "${CLAUDE_MCP_EXPECTED}"; then
+        pass "the MCP servers Claude Code may use are the ones in vars.yml, in a file of root's"
+    else
+        fail "${CLAUDE_MCP} is missing, not root's, or differs from claude_code_mcp_servers in vars.yml; run ./deploy.sh claude on the Mac"
+    fi
+
+    if [[ -n "${PLAYWRIGHT_VERSION}" ]]; then
+        PLAYWRIGHT_GOT="$(node -p 'require(process.argv[1]).version' "${PLAYWRIGHT_DIR}/node_modules/@playwright/mcp/package.json" 2>/dev/null)"
+        if [[ "${PLAYWRIGHT_GOT}" == "${PLAYWRIGHT_VERSION}" ]]; then
+            pass "Playwright MCP ${PLAYWRIGHT_VERSION} is installed, the pinned version"
+        else
+            fail "Playwright MCP is '${PLAYWRIGHT_GOT:-missing}', expected ${PLAYWRIGHT_VERSION}; run ./deploy.sh claude on the Mac"
+        fi
+        PLAYWRIGHT_FOREIGN="$(find "${PLAYWRIGHT_DIR}" \( ! -user root -o -perm /022 \) ! -type l -print -quit 2>/dev/null)"
+        if [[ -d "${PLAYWRIGHT_DIR}" && -z "${PLAYWRIGHT_FOREIGN}" ]]; then
+            pass "its files belong to root and only root can change them"
+        else
+            fail "a file of Playwright MCP is not root's alone: ${PLAYWRIGHT_FOREIGN:-${PLAYWRIGHT_DIR} is missing}"
+        fi
+        if [[ "$(stat -c '%a %U:%G' /etc/ser5/playwright-mcp.json 2>/dev/null)" == "644 root:root" ]] \
+            && same_json /etc/ser5/playwright-mcp.json "${PLAYWRIGHT_CONFIG_EXPECTED}"; then
+            pass "its configuration is the one in vars.yml, in a file of root's"
+        else
+            fail "/etc/ser5/playwright-mcp.json is missing, not root's, or differs from vars.yml; run ./deploy.sh claude on the Mac"
+        fi
+        if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+            if as_agent /usr/local/lib/ser5/playwright-mcp-probe >/dev/null 2>&1; then
+                pass "the Playwright MCP server starts as ${RESTRICTED_USER} and answers"
+            else
+                fail "the Playwright MCP server does not answer as ${RESTRICTED_USER}; see: sudo ser5-agent-run /usr/local/lib/ser5/playwright-mcp-probe"
+            fi
+            if as_agent /usr/bin/chromium --headless --disable-gpu --user-data-dir=/tmp/ser5-chromium-probe --dump-dom about:blank 2>/dev/null | grep_all '<html'; then
+                pass "Chromium starts as ${RESTRICTED_USER} with its own sandbox"
+            else
+                fail "Chromium does not start as ${RESTRICTED_USER}, so Claude Code has no browser to drive"
+            fi
+        fi
+    fi
+
+    if [[ "$(stat -c '%a %U:%G' /etc/claude-code/CLAUDE.md 2>/dev/null)" == "644 root:root" ]]; then
+        pass "the rules every session starts with are in place, in a file of root's"
+    else
+        fail "/etc/claude-code/CLAUDE.md is missing or not root's; run ./deploy.sh claude on the Mac"
+    fi
+
+    # GitHub is optional. Whether the file exists and who may read it is all
+    # that is looked at; gh asks GitHub whether the token is still good.
+    GH_HOSTS="${CLAUDE_HOME}/.config/gh/hosts.yml"
+    if [[ -e "${GH_HOSTS}" ]]; then
+        if [[ "$(stat -c '%a %U' "${GH_HOSTS}" 2>/dev/null)" == "600 ${RESTRICTED_USER}" ]]; then
+            pass "the GitHub token of ${RESTRICTED_USER} is readable by ${RESTRICTED_USER} alone"
+        else
+            fail "${GH_HOSTS} is $(stat -c '%a %U' "${GH_HOSTS}" 2>/dev/null), expected 600 ${RESTRICTED_USER}"
+        fi
+        if [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+            if as_agent /usr/bin/gh auth status --hostname github.com >/dev/null 2>&1; then
+                pass "GitHub accepts the token of ${RESTRICTED_USER}"
+            else
+                warn "GitHub no longer accepts the token of ${RESTRICTED_USER} (expired or revoked); see docs/09-claude-code.md"
+            fi
+        fi
+    fi
+
+    # Whether the file exists is all that is looked at here.
+    if [[ ! -e "${CLAUDE_HOME}/.claude/.credentials.json" ]]; then
+        warn "${RESTRICTED_USER} is not logged in to claude.ai, so Remote Control is not running (INSTALL.md, Phase 8)"
+    elif [[ "${AGENT_CAN_RUN}" -eq 1 ]]; then
+        if as_agent /usr/bin/claude auth status >/dev/null 2>&1; then
+            pass "${RESTRICTED_USER} is logged in to claude.ai"
+        else
+            warn "the login of ${RESTRICTED_USER} to claude.ai is no longer valid; renew it: sudo ser5-agent-shell, then claude and /login"
+        fi
+        if as_agent /usr/bin/systemctl --user is-active --quiet "${CLAUDE_UNIT}" >/dev/null 2>&1; then
+            pass "Remote Control is running as ${RESTRICTED_USER}"
+        else
+            fail "Remote Control is not running; see: sudo ser5-agent-run systemctl --user status ${CLAUDE_UNIT}"
+        fi
     fi
 fi
 

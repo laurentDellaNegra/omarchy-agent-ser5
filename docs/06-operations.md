@@ -60,7 +60,7 @@ Everything is in `vars.yml` on the Mac. Edit it and run the phase that owns the 
 The disk is not encrypted, so treat everything on it as read. In this order:
 
 1. **Tailscale.** In the admin console, remove the machine `ser5`. Its key stops working at once.
-2. **Agent credentials.** Revoke every key and session `agent` held (Phase 8 keeps the list).
+2. **Agent credentials.** Revoke every key and session `agent` held; the list is in [09-claude-code.md](09-claude-code.md).
 3. **Mullvad.** On mullvad.net, remove the SER5 from the account's devices. The account number was on the drive and stays valid; open a new account if that matters.
 4. **Wi-Fi.** If the SER5 was on Wi-Fi, change the Wi-Fi password on the router.
 5. **The Mac.** Remove the old host key, so a machine presenting it is no longer trusted.
@@ -88,5 +88,5 @@ There is no uninstall playbook. Each control is one file this repository created
 - **Loopback is shared with `agent`.** Do not run an unauthenticated service on `127.0.0.1`.
 - **The disk is not encrypted.** Whoever has the machine has what is on it. Keep on the SER5 only secrets you can revoke.
 - **The login screen is the only lock.** Lock the desktop or log out when you leave the SER5's keyboard.
-- **`agent` has no tools yet.** Phase 8 chooses a workload and pins its version.
+- **Your claude.ai account opens the `agent` account.** From Phase 8 on, Remote Control lets whoever holds that account run commands as `agent`. Keep two-factor authentication on it.
 - **Nothing reaches you while you are away.** Notifications wait in the log file.

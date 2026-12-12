@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Managed by omarchy-agent-ser5 (playbooks/70-claude-code.yml).
+#
+# Starts the Playwright MCP server the way Claude Code does, sends it the
+# opening message of the protocol and expects it to name itself. No browser is
+# opened. Run as {{ restricted_user }}: sudo ser5-agent-run /usr/local/lib/ser5/playwright-mcp-probe
+set -uo pipefail
+
+REQUEST='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ser5-probe","version":"1"}}}'
+
+# The server may keep running after its input closes; timeout ends it then.
+answer="$( { printf '%s\n' "${REQUEST}"; sleep 3; } \
+    | timeout 20 {{ claude_code_mcp_servers.playwright.command | default('/usr/bin/node') }}{% for arg in claude_code_mcp_servers.playwright.args | default([]) %} "{{ arg }}"{% endfor %} 2>&1)"
+
+if grep -q '"serverInfo"' <<<"${answer}"; then
+    echo "Playwright MCP answered."
+    exit 0
+fi
+echo "Playwright MCP did not answer the opening message. It said:" >&2
+tail -n 15 <<<"${answer}" >&2
+exit 1

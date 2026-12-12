@@ -33,7 +33,7 @@ Yes. Omarchy 4.5.0 starts closer to the target than a fresh Debian does: firewal
 | IPv6 disabled in the VPN phase | sysctl drop-in; loopback left enabled | Same, plus `ipv6.method disabled` in each NetworkManager profile, which otherwise turns IPv6 back on |
 | `ser5-sanity-check` | Ported; one profile covering everything deployed, plus drift checks | Extended |
 | Ansible from the laptop, prompted secrets | Unchanged model; Python is already on the target | Same |
-| Hermes, Herdr | Not set up for now (D5) | Deferred |
+| Hermes, Herdr | Not set up. Claude Code is what `agent` runs first (D5) | Deferred |
 
 ## 3. Decisions
 
@@ -45,7 +45,7 @@ Yes. Omarchy 4.5.0 starts closer to the target than a fresh Debian does: firewal
 | D2 | Disk encryption | Off, since 2026-12-04. It was on before | The SER5 starts by itself after a remote reboot or a power cut, with nothing typed at its keyboard. In exchange, whoever takes the machine or its drive can read and change everything on it; §4.8 lists what that exposes and what to do then. Encryption is chosen in the installer, so the SER5 is installed again (Phase 0) |
 | D3 | Desktop | You keep the Omarchy desktop. `agent` needs to control a browser and applications | `agent` gets a virtual display, not a desktop on the monitor (§4.3) |
 | D4 | VPN layout | As today, and the connection drops must be solved | §4.4 |
-| D5 | What `agent` runs | Not for now | Phase 8 is parked |
+| D5 | What `agent` runs | Claude Code, driven through Remote Control. An autonomous agent may follow, in an account of its own | Phase 8 |
 | D6 | How a desktop for `agent` would be opened | Not needed: virtual display | `agent` has no password, no login, and the login screen is untouched |
 | D7 | VPN engine | Keep the Mullvad app | Fixed firewall marks for Tailscale (§4.4). Kernel WireGuard with a kill switch written here is the fallback if the Phase 5 acceptance test fails |
 | D8 | How the agent's activity reaches you | Notifications go to a log file on the box, rotated so it cannot overflow | Nothing is sent off the box: no notification service and no token to store. You read the file over SSH (§4.7, Phase 7) |
@@ -88,7 +88,7 @@ Four layers. Each is a variable, so one that breaks a real workload can be relax
 - `pam_wheel` on `su`.
 - `NoNewPrivileges=yes` on `user@1100.service`. Setuid and file-capability binaries stop working for everything the agent runs: `su`, `sudo`, `pkexec`, `mount`, `mullvad-exclude`, and any future setuid bug.
 
-**Isolation from the rest of the machine,** on the same unit: `PrivateTmp`, `ProtectProc=invisible` (cannot see other users' processes or command lines), `ProtectKernelLogs`, `ProtectKernelModules`, `RestrictSUIDSGID`, `InaccessiblePaths=/home/laurent /root /boot`, `LimitCORE=0`. `ProtectClock` was in an earlier draft and is left out: it restricts device access as a side effect, which would cut the virtual display off from the GPU, and an unprivileged user cannot set the clock anyway.
+**Isolation from the rest of the machine,** on the same unit: `PrivateTmp`, `ProtectProc=invisible` (cannot see other users' processes or command lines), `ProtectKernelModules`, `InaccessiblePaths=/home/laurent /root /boot`, `LimitCORE=0`. `ProtectClock` was in an earlier draft and is left out: it restricts device access as a side effect, which would cut the virtual display off from the GPU, and an unprivileged user cannot set the clock anyway. `RestrictSUIDSGID` and `ProtectKernelLogs` were set until Phase 8 and are left out, because Claude Code's own sandbox, built on bubblewrap, could not start with them. systemd implements the first by refusing the `openat2` system call, which bubblewrap 0.13 needs; a setuid file the agent creates gives it nothing, because of `NoNewPrivileges` and because the account is in no group but its own. The second hides `/proc/kmsg` under a mount, and the kernel then refuses a new `/proc` inside a user namespace; the kernel log stays closed to the agent through `kernel.dmesg_restrict=1` (Phase 2).
 
 **Network and resources,** on `user-1100.slice`, so they apply however a process was started:
 
@@ -105,7 +105,7 @@ Known limits:
 - The agent still talks to the whole internet. Destination allow-listing would need an egress proxy and is not in this plan.
 - A kernel exploit defeats all of it. User namespaces stay enabled because browser and agent sandboxes need them.
 
-**Tooling.** In 4.5.0 Omarchy's mise configuration applied system-wide, so any account got the agent CLIs on first use, self-updating every four hours (audit F8). From 4.6.0 the agent CLIs are pacman packages, installed for every user when chosen from Install > AI, and the system-wide mise list is empty; the sanity check warns when one of them is installed. Until a workload is chosen, a policy file in the agent's mise configuration disables every tool in that list; Phase 8 enables the chosen one with a pinned version and a release-age cooldown. A policy file in your own configuration disables the self-updating ones. Omarchy's own agent skill, which teaches agents to use `sudo` and `pkexec`, is never linked for `agent`, because its per-user setup is not run (audit F17).
+**Tooling.** In 4.5.0 Omarchy's mise configuration applied system-wide, so any account got the agent CLIs on first use, self-updating every four hours (audit F8). From 4.6.0 the agent CLIs are pacman packages, installed for every user when chosen from Install > AI, and the system-wide mise list is empty; the sanity check warns when one of them is installed. A policy file in the agent's mise configuration disables every tool in that list. Phase 8 installs Claude Code from Omarchy's package instead: the program belongs to root, and its version changes only with a system update. A policy file in your own configuration disables the self-updating ones. Omarchy's own agent skill, which teaches agents to use `sudo` and `pkexec`, is never linked for `agent`, because its per-user setup is not run (audit F17).
 
 ### 4.3 The agent's display
 
@@ -407,9 +407,26 @@ Starts with validation V5. Needs the account from Phase 3 and `inet ser5` from P
 
 **Done when** each of `sudo -n true`, `ls /home/laurent` and a connection to the LAN gateway, run as `agent`, writes one notification line within a minute; a normal `curl https://…` writes none but shows in `ser5-agent-report`; a loop of 10,000 refused commands leaves `/var/log/ser5/` under its cap; and stopping the monitor turns the sanity check red.
 
-### Phase 8 — Workloads
+### Phase 8 — Claude Code
 
-Parked (D5). When you choose what `agent` runs: pinned versions, systemd user units, dashboards on loopback reached through `PermitOpen` tunnels.
+`agent` runs Claude Code, and you drive it from the Claude app or claude.ai/code through Remote Control (D5). Needs Phases 3, 4 and 7.
+
+1. The `claude-code` package from Omarchy's repository, with `bubblewrap` and `socat` for Claude Code's own sandbox.
+2. `/etc/claude-code/managed-settings.json`: no self-update, no usage statistics, a question before each action, no mode that allows everything. `agent` cannot edit it.
+3. `ser5-claude-remote.service`, a unit of the agent's systemd manager, started at boot and restarted when it stops. It is skipped until `agent` is logged in to claude.ai, which is done by hand.
+4. Playwright MCP at a pinned version, installed from npm by root where `agent` cannot write, driving the machine's Chromium on the virtual display, with a profile of its own. `/etc/claude-code/managed-mcp.json` makes it the only MCP server Claude Code uses.
+5. A "Claude Code" section in the sanity check: package, settings, a bubblewrap sandbox that starts, the MCP list, the browser, login, service.
+6. `/etc/claude-code/CLAUDE.md`: the rules every session starts with (commit and push only when asked, pull requests, no secret on a command line).
+7. `gh` and the agent's Git identity. The GitHub token is a fine-grained one, for selected repositories, entered by hand.
+8. `docs/09-claude-code.md`, with the list of credentials `agent` holds.
+
+Remote Control makes outbound connections only, so nothing listens and the firewall is unchanged. It makes the claude.ai account a way into the `agent` account, and into that account only.
+
+Two settings left the agent's sandbox for this phase, `RestrictSUIDSGID` and `ProtectKernelLogs`: bubblewrap cannot start with either (§4.2).
+
+The Claude extension for Chrome is left out: it needs a claude.ai web session in the agent's browser profile, which opens the whole account, and Playwright MCP covers the need (docs/09-claude-code.md). An autonomous agent would get a second restricted account, so that it cannot read Claude Code's login.
+
+**Done when** `ser5` shows in the Claude app after a restart of the machine with nobody logged in, a session there runs `id` as `agent` and opens a page in the browser on the virtual display, and the sanity check shows no failure.
 
 ## 7. On-box validations
 

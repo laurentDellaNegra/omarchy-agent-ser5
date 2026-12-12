@@ -1,0 +1,24 @@
+# Managed by omarchy-agent-ser5 (playbooks/70-claude-code.yml).
+#
+# Claude Code's Remote Control server, as a unit of the agent's own systemd
+# manager: the manager's sandbox applies to it and to every session it starts.
+# It makes outbound connections only and listens on nothing. Installed for
+# every user and skipped by all but {{ restricted_user }}.
+#
+# It is skipped until {{ restricted_user }} is logged in to claude.ai. It stops by itself
+# after about ten minutes without network, hence Restart=always.
+[Unit]
+Description=Claude Code Remote Control for {{ restricted_user }}
+ConditionUser={{ restricted_user }}
+ConditionPathExists=%h/.claude/.credentials.json
+After=ser5-agent-display.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/{{ claude_code_workdir }}
+ExecStart=/usr/bin/claude remote-control --name {{ claude_code_remote_name }}
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

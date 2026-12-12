@@ -574,6 +574,80 @@ Records what `agent` does and writes what needs your attention to a log file on 
 
 Done when the three commands behave as described and `sudo ser5-sanity-check` shows no `FAIL` in its "Agent monitoring" section.
 
-## Phase 8 — Workloads
+## Phase 8 — Claude Code
 
-Parked. When you choose what `agent` runs: a pinned version, a unit of the agent's systemd manager, and dashboards on loopback reached through an SSH forward.
+Claude Code runs as `agent` and you drive it from the Claude app or claude.ai/code, through Remote Control. It needs a claude.ai subscription. Details: [docs/09-claude-code.md](docs/09-claude-code.md).
+
+1. Deploy. It installs the package, the settings `agent` cannot change and the service. The service waits for the login of step 2.
+
+   **On the Mac:**
+
+   ```bash
+   ./deploy.sh claude
+   ```
+
+2. Log in to claude.ai as `agent`. Do not paste the address or the code anywhere else: they give access to your account.
+
+   **On the SER5:**
+
+   ```bash
+   sudo ser5-agent-shell
+   ```
+
+   ```bash
+   cd ~/work && claude
+   ```
+
+   Choose the login with a claude.ai subscription, open the address in a browser on the Mac, paste the code back, and accept to trust the folder. Type `/exit`.
+
+3. Answer Remote Control's own question, once.
+
+   **On the SER5**, still in the agent's terminal:
+
+   ```bash
+   claude remote-control --name ser5
+   ```
+
+   Answer `y`. When it says it is connected, stop it with Ctrl-C, then leave the agent's terminal with `exit`.
+
+4. Deploy again. This time it starts the service and checks that it stays up.
+
+   **On the Mac:**
+
+   ```bash
+   ./deploy.sh claude
+   ```
+
+5. Open the Claude app on your phone, or claude.ai/code, pick `ser5`, and ask it to run `id`. The answer names `agent`.
+
+6. Restart the SER5 and, without logging in at its screen, wait two minutes. `ser5` is back in the app.
+
+7. Try the browser. Open the agent's display from the Mac over VNC (Phase 3), then ask Claude, in a session: "open https://example.org in the browser and tell me the title of the page". Approve the tool it asks for. A Chromium window opens on the display and Claude answers "Example Domain".
+
+8. Optional: give `agent` access to some of your GitHub repositories. Make a fine-grained token on github.com, limited to those repositories, with the permissions listed in [docs/09-claude-code.md](docs/09-claude-code.md). Then enter it as `agent`, at the prompt `gh` opens for it. Never write the token after the command: it is refused there, and recorded.
+
+   **On the SER5:**
+
+   ```bash
+   sudo ser5-agent-shell
+   ```
+
+   ```bash
+   gh auth login --hostname github.com --git-protocol https --insecure-storage
+   ```
+
+   Choose "Paste an authentication token", paste the token at the prompt, where it is not shown, and press Enter. Answer yes if it offers to authenticate Git.
+
+   ```bash
+   gh auth setup-git
+   ```
+
+   ```bash
+   gh auth status
+   ```
+
+   The last command names your account. Leave with `exit`, then ask Claude, in a session, to clone one of the repositories.
+
+Done when steps 6 and 7 work and `sudo ser5-sanity-check` shows no `FAIL` in its "Claude Code" section.
+
+The login expires. The sanity check warns when it has; [docs/09-claude-code.md](docs/09-claude-code.md) says how to renew it.

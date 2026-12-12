@@ -19,7 +19,7 @@ Ansible setup for a Beelink SER5 running Omarchy 4.6.0 as a hardened host for AI
 | 5 | Tailscale through lockdown | Written; not yet run on the machine |
 | 6 | Sanity check and routine | Written; not yet run on the machine |
 | 7 | Agent monitoring | Written; not yet run on the machine |
-| 8 | Workloads | Parked |
+| 8 | Claude Code for `agent`, with Remote Control | Written |
 
 Phases 3 to 7 were written before any of them could be tried on the machine. Where the design rests on behaviour that could only be read about (PLAN.md, section 7), the playbook tests it on the spot and stops with a clear message.
 
@@ -28,7 +28,7 @@ Phases 3 to 7 were written before any of them could be tried on the machine. Whe
 - [PLAN.md](PLAN.md) — design, decisions, phases, risks.
 - [docs/00-security-audit.md](docs/00-security-audit.md) — security audit of Omarchy 4.5.0 as an agent host, with the changes of 4.6.0.
 - [INSTALL.md](INSTALL.md) — the steps to run, in order.
-- [docs/01](docs/01-system-hardening.md) to [docs/08](docs/08-agent-monitoring.md) — one guide per area: core hardening, the `agent` user, its display, Mullvad and the firewall, Tailscale, operations and recovery, the sanity check, agent monitoring.
+- [docs/01](docs/01-system-hardening.md) to [docs/09](docs/09-claude-code.md) — one guide per area: core hardening, the `agent` user, its display, Mullvad and the firewall, Tailscale, operations and recovery, the sanity check, agent monitoring, Claude Code.
 
 ## Layout
 
@@ -45,6 +45,7 @@ playbooks/
   40-remote-access.yml         Tailscale through lockdown, watchdog
   50-sanity-check.yml          installs, runs and schedules ser5-sanity-check
   60-agent-monitoring.yml      audit rules, notification log, report
+  70-claude-code.yml           Claude Code for the agent, with Remote Control
   vars/preflight-probes.yml    the commands preflight runs
   tasks/preflight-evaluate.yml checks and report
 templates/                     files rendered by the playbooks

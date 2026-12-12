@@ -1,0 +1,440 @@
+---
+# Phase 8 — Claude Code for the agent, driven through Remote Control.
+#
+# Claude Code runs as the restricted user, inside its sandbox, and is reached
+# from the Claude app or claude.ai/code. It makes outbound connections only,
+# through Mullvad like everything the agent does; nothing listens.
+#
+#   package            Omarchy's claude-code: the program belongs to root
+#   managed settings   /etc/claude-code/managed-settings.json, which the agent
+#                      cannot edit: no self-update, no bypass mode
+#   service            ser5-claude-remote.service, a unit of the agent's own
+#                      systemd manager, started at boot
+#   browser            Playwright MCP at a fixed version, in a folder of
+#                      root's, driving Chromium on the agent's virtual display
+#   MCP servers        /etc/claude-code/managed-mcp.json: the only ones Claude
+#                      Code uses
+#   rules              /etc/claude-code/CLAUDE.md, read by every session
+#   GitHub             gh, and the agent's Git identity. The token is entered
+#                      by hand, as the agent
+#
+# The login to claude.ai cannot be automated: it is done once by hand, as the
+# agent (INSTALL.md, Phase 8). Until then the service is installed and skipped.
+# Run the phase again after the login.
+#
+# There is no --check mode.
+
+- name: Claude Code for the agent
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    claude_unit: ser5-claude-remote.service
+    claude_units: /etc/systemd/user
+    claude_settings_dir: /etc/claude-code
+    claude_playwright_wanted: "{{ claude_code_playwright_version | string | length > 0 }}"
+    claude_playwright_package_json: "{{ claude_code_playwright_dir }}/node_modules/@playwright/mcp/package.json"
+    agent_systemctl:
+      - runuser
+      - -u
+      - "{{ restricted_user }}"
+      - --
+      - env
+      - "XDG_RUNTIME_DIR=/run/user/{{ restricted_uid }}"
+      - systemctl
+      - --user
+
+  tasks:
+    # --- Guards -------------------------------------------------------------
+    - name: Refuse a dry run
+      ansible.builtin.assert:
+        that: not ansible_check_mode
+        fail_msg: "The Claude Code phase has no dry run."
+
+    - name: Look for the phases this one builds on
+      ansible.builtin.stat:
+        path: "/etc/ser5/phases/{{ item }}"
+      loop:
+        - agent
+        - vpn
+        - monitor
+      register: claude_markers
+
+    # Monitoring first, so that everything Claude Code runs is recorded.
+    - name: Require the agent, VPN and monitoring phases
+      ansible.builtin.assert:
+        that: claude_markers.results | map(attribute='stat.exists') | min
+        fail_msg: "Run ./deploy.sh agent, ./deploy.sh vpn and ./deploy.sh monitor first."
+
+    - name: Check the settings
+      ansible.builtin.assert:
+        that:
+          - claude_code_workdir is match('^[A-Za-z0-9._-]+$')
+          - claude_code_remote_name is match('^[A-Za-z0-9._-]+$')
+          - "'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' not in (claude_code_managed_settings.env | default({}))"
+        fail_msg: >-
+          claude_code_workdir and claude_code_remote_name take letters, digits,
+          dots, dashes and underscores only, and
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC switches Remote Control off.
+
+    - name: Look up the agent account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ restricted_user }}"
+
+    - name: Remember the agent's home
+      ansible.builtin.set_fact:
+        agent_home: "{{ ansible_facts.getent_passwd[restricted_user][4] }}"
+
+    # --- Install ------------------------------------------------------------
+    - name: Install Claude Code and what its sandbox needs
+      community.general.pacman:
+        name: "{{ claude_code_packages }}"
+        state: present
+        update_cache: false
+      register: claude_package
+
+    - name: Create the managed settings directory
+      ansible.builtin.file:
+        path: "{{ claude_settings_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Readable by everyone: a source Claude Code cannot read is ignored.
+    - name: Write the settings the agent cannot change
+      ansible.builtin.copy:
+        dest: "{{ claude_settings_dir }}/managed-settings.json"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ claude_code_managed_settings | to_nice_json(indent=2) }}\n"
+      register: claude_settings
+
+    # Instructions, not enforcement: Claude Code reads them at the start of
+    # every session, before the user's and the project's own.
+    - name: Write the rules every session starts with
+      ansible.builtin.copy:
+        src: ../files/claude-code-CLAUDE.md
+        dest: "{{ claude_settings_dir }}/CLAUDE.md"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # --- Git ----------------------------------------------------------------
+    # In the agent's own settings, which it can change: this is a default,
+    # not a control. The token is entered by hand and never passes here.
+    - name: Read the agent's Git identity
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, /usr/bin/git, config, --global, --get, "{{ item.key }}"]
+      loop:
+        - { key: user.name, value: "{{ claude_code_git_name }}" }
+        - { key: user.email, value: "{{ claude_code_git_email }}" }
+      loop_control:
+        label: "{{ item.key }}"
+      register: claude_git_current
+      changed_when: false
+      failed_when: false
+      when: item.value | length > 0
+
+    - name: Set the agent's Git identity
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, /usr/bin/git, config, --global, "{{ item.item.key }}", "{{ item.item.value }}"]
+      loop: "{{ claude_git_current.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      changed_when: true
+      when:
+        - item.item.value | length > 0
+        - (item.stdout | default('') | trim) != item.item.value
+
+    # --- Browser ------------------------------------------------------------
+    - name: Require the virtual display for the browser
+      ansible.builtin.stat:
+        path: /etc/ser5/phases/display
+      register: claude_display_marker
+      when: claude_playwright_wanted | bool
+
+    - name: Stop if there is no display for the browser
+      ansible.builtin.assert:
+        that: claude_display_marker.stat.exists
+        fail_msg: "Playwright MCP shows its browser on the agent's virtual display. Run ./deploy.sh agent first, or empty claude_code_playwright_version in vars.yml."
+      when: claude_playwright_wanted | bool
+
+    - name: Create the folder Playwright MCP is installed in
+      ansible.builtin.file:
+        path: "{{ claude_code_playwright_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: claude_playwright_wanted | bool
+
+    - name: Read the installed Playwright MCP version
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/node
+          - -p
+          - "require(process.argv[1]).version"
+          - "{{ claude_playwright_package_json }}"
+      register: claude_playwright_installed
+      changed_when: false
+      failed_when: false
+      when: claude_playwright_wanted | bool
+
+    # As root, so the agent cannot change what it then runs. --ignore-scripts:
+    # no code from the packages runs at installation, and no browser is
+    # downloaded; the machine's Chromium is used.
+    - name: Install Playwright MCP at its pinned version
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/npm
+          - install
+          - --prefix
+          - "{{ claude_code_playwright_dir }}"
+          - --ignore-scripts
+          - --no-audit
+          - --no-fund
+          - --omit=dev
+          - --save-exact
+          - "@playwright/mcp@{{ claude_code_playwright_version }}"
+      environment:
+        npm_config_update_notifier: "false"
+      register: claude_playwright_install
+      changed_when: true
+      when:
+        - claude_playwright_wanted | bool
+        - (claude_playwright_installed.stdout | default('') | trim) != (claude_code_playwright_version | string)
+
+    - name: Remove Playwright MCP when it is switched off
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ claude_code_playwright_dir }}"
+        - /etc/ser5/playwright-mcp.json
+        - /usr/local/lib/ser5/playwright-mcp-probe
+      when: not (claude_playwright_wanted | bool)
+
+    - name: Write the Playwright MCP configuration
+      ansible.builtin.copy:
+        dest: /etc/ser5/playwright-mcp.json
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ claude_code_playwright_config | to_nice_json(indent=2) }}\n"
+      register: claude_playwright_config_file
+      when: claude_playwright_wanted | bool
+
+    - name: Install the probe that asks the MCP server who it is
+      ansible.builtin.template:
+        src: ../templates/ser5-playwright-mcp-probe.sh.j2
+        dest: /usr/local/lib/ser5/playwright-mcp-probe
+        owner: root
+        group: root
+        mode: "0755"
+        validate: "bash -n %s"
+      when: claude_playwright_wanted | bool
+
+    # --- MCP servers --------------------------------------------------------
+    - name: Write the list of MCP servers Claude Code may use
+      ansible.builtin.copy:
+        dest: "{{ claude_settings_dir }}/managed-mcp.json"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ {'mcpServers': claude_code_mcp_servers} | to_nice_json(indent=2) }}\n"
+      register: claude_mcp_file
+
+    - name: Start the MCP server as the agent and ask who it is
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ser5-agent-run, /usr/local/lib/ser5/playwright-mcp-probe]
+      register: claude_playwright_probe
+      changed_when: false
+      failed_when: false
+      when: claude_playwright_wanted | bool
+
+    - name: Stop if the MCP server does not answer
+      ansible.builtin.fail:
+        msg:
+          - "Playwright MCP {{ claude_code_playwright_version }} did not answer as {{ restricted_user }}."
+          - "{{ claude_playwright_probe.stdout_lines | default([]) }}"
+          - "{{ claude_playwright_probe.stderr_lines | default([]) }}"
+      when:
+        - claude_playwright_wanted | bool
+        - claude_playwright_probe.rc != 0
+
+    # Chromium's own sandbox needs user namespaces, inside the agent's
+    # confinement. Headless and with a throwaway profile in the agent's own
+    # /tmp: it needs no display to prove that, and touches no real profile.
+    - name: Start Chromium as the agent, with its sandbox
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/ser5-agent-run
+          - /usr/bin/timeout
+          - "30"
+          - /usr/bin/chromium
+          - --headless
+          - --disable-gpu
+          - --user-data-dir=/tmp/ser5-chromium-probe
+          - --dump-dom
+          - about:blank
+      register: claude_chromium_probe
+      changed_when: false
+      failed_when: false
+      when: claude_playwright_wanted | bool
+
+    - name: Stop if Chromium does not start for the agent
+      ansible.builtin.fail:
+        msg:
+          - "Chromium did not start as {{ restricted_user }} with its sandbox on (exit code {{ claude_chromium_probe.rc }})."
+          - "{{ claude_chromium_probe.stderr_lines | default([]) | last | default('') }}"
+      when:
+        - claude_playwright_wanted | bool
+        - claude_chromium_probe.rc != 0 or '<html' not in claude_chromium_probe.stdout
+
+    - name: Create the folder the sessions start in
+      ansible.builtin.file:
+        path: "{{ agent_home }}/{{ claude_code_workdir }}"
+        state: directory
+        owner: "{{ restricted_user }}"
+        group: "{{ restricted_user }}"
+        mode: "0755"
+
+    # --- Service ------------------------------------------------------------
+    - name: Create the unit directory
+      ansible.builtin.file:
+        path: "{{ claude_units }}/default.target.wants"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the Remote Control unit
+      ansible.builtin.template:
+        src: ../templates/ser5-claude-remote.service.j2
+        dest: "{{ claude_units }}/{{ claude_unit }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: claude_unit_file
+
+    - name: Start Remote Control with the agent's manager
+      ansible.builtin.file:
+        src: "../{{ claude_unit }}"
+        dest: "{{ claude_units }}/default.target.wants/{{ claude_unit }}"
+        state: link
+        force: true
+        follow: false
+
+    - name: Reload the agent's manager
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['daemon-reload'] }}"
+      changed_when: true
+
+    # --- Login --------------------------------------------------------------
+    # Only whether the file exists is looked at, never what it holds.
+    - name: See whether the agent is logged in to claude.ai
+      ansible.builtin.stat:
+        path: "{{ agent_home }}/.claude/.credentials.json"
+        get_checksum: false
+      register: claude_login
+
+    - name: Say what is left to do by hand
+      ansible.builtin.debug:
+        msg:
+          - "{{ restricted_user }} is not logged in to claude.ai yet, so Remote Control is installed but not running."
+          - "ON THE SER5: sudo ser5-agent-shell"
+          - "then: cd ~/{{ claude_code_workdir }} && claude"
+          - "Log in, trust the folder, /exit. Then: claude remote-control --name {{ claude_code_remote_name }}"
+          - "Answer y, stop it with Ctrl-C, exit. Then run ./deploy.sh claude again on the Mac."
+      when: not claude_login.stat.exists
+
+    # --- Apply --------------------------------------------------------------
+    # A restart ends the sessions that are open, so it only happens when
+    # something changed.
+    - name: Restart Remote Control to apply changes
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['restart', claude_unit] }}"
+      changed_when: true
+      when:
+        - claude_login.stat.exists
+        - claude_package is changed or claude_settings is changed or claude_unit_file is changed
+          or claude_mcp_file is changed or claude_playwright_install is changed
+          or claude_playwright_config_file is changed
+
+    - name: Keep Remote Control running
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['start', claude_unit] }}"
+      changed_when: false
+      failed_when: false
+      when: claude_login.stat.exists
+
+    # A server that exits at once is being restarted every thirty seconds and
+    # reads as "activating" here, not as "active".
+    - name: Give Remote Control time to connect or to give up
+      ansible.builtin.pause:
+        seconds: 20
+      when: claude_login.stat.exists
+
+    - name: Check that Remote Control is still running
+      ansible.builtin.command:
+        argv: "{{ agent_systemctl + ['is-active', claude_unit] }}"
+      register: claude_active
+      changed_when: false
+      failed_when: false
+      when: claude_login.stat.exists
+
+    - name: Read its log if it is not
+      ansible.builtin.command:
+        argv:
+          - journalctl
+          - "_UID={{ restricted_uid }}"
+          - "_SYSTEMD_USER_UNIT={{ claude_unit }}"
+          - -n
+          - "30"
+          - --no-pager
+          - -o
+          - cat
+      register: claude_log
+      changed_when: false
+      failed_when: false
+      when:
+        - claude_login.stat.exists
+        - claude_active.rc != 0
+
+    - name: Stop if Remote Control does not stay up
+      ansible.builtin.fail:
+        msg:
+          - "Remote Control does not stay up as {{ restricted_user }} ({{ claude_active.stdout | default('') | trim }}). Its last log lines follow."
+          - "If it asks a question (to enable Remote Control, to trust the folder) or for a login, answer it once by hand:"
+          - "ON THE SER5: sudo ser5-agent-shell, then: cd ~/{{ claude_code_workdir }} && claude remote-control --name {{ claude_code_remote_name }}"
+          - "{{ claude_log.stdout_lines | default([]) }}"
+      when:
+        - claude_login.stat.exists
+        - claude_active.rc != 0
+
+    # --- What the admin needs next ------------------------------------------
+    - name: Read the installed version
+      ansible.builtin.command:
+        argv: [pacman, -Q, claude-code]
+      register: claude_version
+      changed_when: false
+
+    - name: Show what was set up
+      ansible.builtin.debug:
+        msg:
+          - "Installed: {{ claude_version.stdout | trim }}. It changes only with a system update."
+          - "Remote Control: {{ 'running as ' ~ restricted_user ~ ', under the name ' ~ claude_code_remote_name if claude_login.stat.exists else 'waiting for the login' }}."
+          - "Sessions start in {{ agent_home }}/{{ claude_code_workdir }}."
+          - "MCP servers: {{ claude_code_mcp_servers | list | join(', ') or 'none' }}."
+
+    - name: Record that the Claude Code phase is deployed
+      ansible.builtin.copy:
+        dest: /etc/ser5/phases/claude
+        owner: root
+        group: root
+        mode: "0644"
+        content: "Deployed by playbooks/70-claude-code.yml. The sanity check tests this phase while the file exists.\n"

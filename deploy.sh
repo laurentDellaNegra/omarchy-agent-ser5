@@ -17,6 +17,8 @@ set -euo pipefail
 #   tailscale   Tailscale through lockdown, watchdog; asks for an auth key
 #   verify      schedules the sanity check: daily, after starts and updates
 #   monitor     agent audit rules, notification log, report command
+#   claude      Claude Code for the agent, with Remote Control; run it again
+#               after the login to claude.ai
 #
 # --check   dry run, for preflight, core and verify. For preflight it runs
 #           every probe and skips the snapshot.
@@ -25,7 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 usage() {
-    sed -n '4,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
@@ -112,6 +114,11 @@ case "$PHASE" in
         require_final_port
         refuse_check
         PLAYBOOKS=(playbooks/60-agent-monitoring.yml playbooks/50-sanity-check.yml)
+        ;;
+    claude)
+        require_final_port
+        refuse_check
+        PLAYBOOKS=(playbooks/70-claude-code.yml playbooks/50-sanity-check.yml)
         ;;
     -h | --help)
         usage
@@ -229,5 +236,12 @@ case "$PHASE" in
         echo "==> Agent monitoring is on."
         echo "    Notifications, ON THE SER5:  tail -f /var/log/ser5/agent-notify.log"
         echo "    Summary of the last day:     sudo ser5-agent-report"
+        ;;
+    claude)
+        echo "==> Claude Code is set up for the agent."
+        echo "    1. Review every [FAIL] and [WARN] in the report above."
+        echo "    2. If the report says the agent is not logged in to claude.ai, do the login"
+        echo "       by hand (INSTALL.md, Phase 8), then run ./deploy.sh claude again."
+        echo "    3. Otherwise open the Claude app or claude.ai/code and pick the SER5."
         ;;
 esac

@@ -120,13 +120,22 @@ agent_blocked_ipv6:
 # check then reports it as a difference.
 # ProtectClock is left out on purpose: it restricts device access as a side
 # effect, which would cut the display off from the GPU's render node.
+# Two more are left out because no sandbox built on bubblewrap (Claude Code's
+# is one) starts for the agent with them:
+#   RestrictSUIDSGID   systemd implements it by refusing the openat2 system
+#                      call, which bubblewrap 0.13 cannot do without. A setuid
+#                      file the agent creates gives it nothing: NoNewPrivileges
+#                      stops it for everything the agent runs, and the account
+#                      is in no group but its own.
+#   ProtectKernelLogs  it hides /proc/kmsg under a mount, and the kernel then
+#                      refuses a new /proc inside a user namespace. The kernel
+#                      log stays closed to the agent through
+#                      kernel.dmesg_restrict above.
 agent_sandbox:
   NoNewPrivileges: "yes"
   PrivateTmp: "yes"
   ProtectProc: invisible
-  ProtectKernelLogs: "yes"
   ProtectKernelModules: "yes"
-  RestrictSUIDSGID: "yes"
   LimitCORE: "0"
 # Hidden from the agent. The admin's home is added automatically.
 agent_inaccessible_paths:
@@ -247,3 +256,87 @@ agent_audit_max_file_mb: 50
 agent_audit_num_logs: 8
 # Upper bound for the whole journal.
 journal_max_use: 1G
+
+# --- Claude Code (Phase 8) ---------------------------------------------------
+
+# Omarchy's pacman package: the program belongs to root, so the agent cannot
+# replace it, and its version changes only when you update the system.
+# bubblewrap and socat are what Claude Code's own sandbox (/sandbox) needs.
+# npm installs Playwright MCP, as root, at deployment only. github-cli is gh:
+# it holds the agent's GitHub token and opens pull requests.
+claude_code_packages:
+  - claude-code
+  - bubblewrap
+  - socat
+  - npm
+  - github-cli
+# Folder in the agent's home where Remote Control sessions start.
+claude_code_workdir: work
+# The name the SER5 has in the Claude app and on claude.ai/code.
+claude_code_remote_name: ser5
+# Written to /etc/claude-code/managed-settings.json. It outranks what a user
+# sets for itself, the agent cannot edit it, and it applies to every account
+# on the machine.
+#   env   no self-update into the agent's home, no usage statistics, no crash
+#         reports. Do not add CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it
+#         switches Remote Control off.
+#   permissions.defaultMode
+#         "default" asks before each action, "acceptEdits" lets file edits
+#         through, "auto" lets Claude decide what needs asking.
+#   permissions.disableBypassPermissionsMode
+#         the mode that allows everything cannot be chosen.
+#   allowClaudeInChromeWithManagedMcp
+#         without it, the list of MCP servers below also rules out the Claude
+#         extension for Chrome. It installs nothing.
+#   attribution
+#         Claude Code adds no line naming itself, and no link to the session,
+#         to commits and pull requests.
+claude_code_managed_settings:
+  env:
+    DISABLE_AUTOUPDATER: "1"
+    DISABLE_TELEMETRY: "1"
+    DISABLE_ERROR_REPORTING: "1"
+  permissions:
+    defaultMode: default
+    disableBypassPermissionsMode: disable
+  allowClaudeInChromeWithManagedMcp: true
+  attribution:
+    commit: ""
+    pr: ""
+    sessionUrl: false
+
+# Who the agent's commits are from: written to the agent's own Git settings.
+# Both empty: nothing is written. The GitHub token itself is entered by hand
+# on the SER5 and is in no file of this repository (INSTALL.md, Phase 8).
+claude_code_git_name: "Laurent Della-Negra"
+claude_code_git_email: "laurent.dellanegra@gmail.com"
+
+# Playwright MCP: lets Claude Code open and drive a browser on the agent's
+# virtual display. Installed from npm by root, at this exact version, into a
+# folder the agent cannot write to. Empty: not installed.
+claude_code_playwright_version: "0.0.86"
+claude_code_playwright_dir: /usr/local/lib/ser5/playwright-mcp
+# Written to /etc/ser5/playwright-mcp.json. The browser is the machine's own
+# Chromium, shown on the virtual display (headless: false) so that you can
+# watch it and step in over VNC, with Chromium's own sandbox on. Its profile
+# is apart from the agent's everyday one: two browsers cannot share a profile.
+claude_code_playwright_config:
+  browser:
+    browserName: chromium
+    userDataDir: "/home/{{ restricted_user }}/.config/ser5-playwright"
+    launchOptions:
+      executablePath: /usr/bin/chromium
+      headless: false
+      chromiumSandbox: true
+  outputDir: "/home/{{ restricted_user }}/{{ claude_code_workdir }}/.playwright-mcp"
+# Written to /etc/claude-code/managed-mcp.json. While that file exists, these
+# are the only MCP servers Claude Code uses, for every account: none can be
+# added from a session or with "claude mcp add". Add one here and deploy.
+claude_code_mcp_servers:
+  playwright:
+    type: stdio
+    command: /usr/bin/node
+    args:
+      - "{{ claude_code_playwright_dir }}/node_modules/@playwright/mcp/cli.js"
+      - --config
+      - /etc/ser5/playwright-mcp.json

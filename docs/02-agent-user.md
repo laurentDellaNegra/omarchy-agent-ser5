@@ -31,11 +31,15 @@ Set on `user@1100.service`, the agent's systemd manager, so every unit it starts
 | `PrivateTmp` | Its own `/tmp`, not the shared one |
 | `ProtectProc=invisible` | It sees no process of another user |
 | `InaccessiblePaths` | `/home/laurent`, `/root`, `/boot` are not there for it |
-| `ProtectKernelLogs`, `ProtectKernelModules` | No kernel log, no module loading |
-| `RestrictSUIDSGID` | It cannot create setuid files |
+| `ProtectKernelModules` | No module loading |
 | `LimitCORE=0` | No core dumps |
 
 `ProtectClock` is left out. It also restricts device access, which would cut the virtual display off from the GPU.
+
+Two settings are left out because no sandbox built on bubblewrap, Claude Code's included, starts for the agent with them:
+
+- **`RestrictSUIDSGID`.** systemd implements it by refusing the `openat2` system call, and bubblewrap 0.13 does not work without that call. The agent can therefore create setuid files, which give it nothing: `NoNewPrivileges` stops them for everything it runs, and the account is in no group but its own.
+- **`ProtectKernelLogs`.** It hides `/proc/kmsg` under a mount, and the kernel then refuses to mount a new `/proc` inside a user namespace, which bubblewrap does for every sandbox. The kernel log stays closed to the agent: `kernel.dmesg_restrict=1` (Phase 2) reserves it for root.
 
 `ProtectProc=invisible` hides `/proc/1` from the agent's manager. Omarchy's `app.slice.d/10-oomd.conf` turns on systemd-oomd for `app.slice`, and loading it reads `/proc/1/cgroup`: `app.slice` then fails to load with "No such process", and with it every socket and service of the agent, the D-Bus socket included. The deployment masks that drop-in for the agent only, with `~/.config/systemd/user/app.slice.d/10-oomd.conf` linked to `/dev/null` in the agent's home. The agent's memory is capped by its slice instead (below); your own session keeps oomd.
 
@@ -70,9 +74,9 @@ Both run the command as a unit of the agent's own manager, so it has exactly the
 
 Omarchy 4.5.0 declared about thirty agent CLIs system-wide through mise. They installed on first use and most updated themselves every four hours with no waiting period (audit F8).
 
-From 4.6.0 that list is empty: the agent CLIs are pacman packages, installed for the whole machine when you pick one from Install > AI, so `agent` can run any you install. The policy files below stay, with an empty list, for tools a user declares in mise. The sanity check warns when one of Omarchy's agent CLI packages is installed (`agent_cli_packages` in `vars.yml`), and when the Claude browser extension has been seeded for every browser profile.
+From 4.6.0 that list is empty: the agent CLIs are pacman packages, installed for the whole machine when you pick one from Install > AI, so `agent` can run any you install. The policy files below stay, with an empty list, for tools a user declares in mise. The sanity check warns when one of Omarchy's agent CLI packages is installed (`agent_cli_packages` in `vars.yml`), other than the `claude-code` that Phase 8 installs on purpose, and when the Claude browser extension has been seeded for every browser profile.
 
-- For `agent`, every tool in that list is disabled until you choose a workload and pin its version (Phase 8).
+- For `agent`, every tool in that list is disabled. Claude Code does not come through mise: Phase 8 installs its package.
 - For `laurent`, the self-updating ones are disabled.
 
 File, in each home: `~/.config/mise/conf.d/ser5-policy.toml`. Omarchy's own agent skill, which teaches agents to use `sudo`, is never linked for `agent`, because Omarchy's per-user setup is not run for it.
