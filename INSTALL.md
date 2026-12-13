@@ -395,7 +395,7 @@ What it changes on the SER5:
 | Area | Change |
 |---|---|
 | Package | `mullvad-vpn-daemon` from the standard Arch repository |
-| VPN | Connected at boot, lockdown on, local network allowed, Mullvad DNS |
+| VPN | Connected at boot, lockdown on, local network allowed, Quad9 DNS asked through the tunnel |
 | Control | Only `wheel` can use the `mullvad` command; `mullvad-exclude` restricted to `wheel` |
 | IPv6 | Off, except loopback |
 | Firewall | The table `inet ser5`, loaded before the network at every boot |

@@ -331,9 +331,10 @@
           Mullvad did not confirm local network access ({{ vpn_lan.stdout }}).
           Connecting now could cut this SSH session, so nothing was connected.
 
-    - name: Use Mullvad's own DNS
+    # An empty mullvad_dns_servers keeps the resolver of the Mullvad relay.
+    - name: Choose the DNS servers asked through the tunnel
       ansible.builtin.command:
-        argv: [mullvad, dns, set, default]
+        argv: "{{ ['mullvad', 'dns', 'set'] + ((['custom'] + mullvad_dns_servers) if mullvad_dns_servers else ['default']) }}"
       changed_when: false
 
     # --- Connect, verify, then lock down ------------------------------------

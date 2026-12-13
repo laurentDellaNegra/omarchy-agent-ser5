@@ -9,7 +9,8 @@ All outbound traffic leaves through Mullvad, and nothing leaves when the tunnel 
 | Item | Setting |
 |---|---|
 | Package | `mullvad-vpn-daemon` from Arch `extra`: daemon and CLI, no desktop app, no AUR |
-| Tunnel | Connects at boot (`auto-connect`), lockdown on, local network allowed so LAN SSH keeps working, Mullvad's own DNS |
+| Tunnel | Connects at boot (`auto-connect`), lockdown on, local network allowed so LAN SSH keeps working |
+| DNS | The servers in `mullvad_dns_servers` (Quad9), asked through the tunnel; see "DNS" below |
 | Control socket | Restricted to `wheel`. `agent` cannot read the account number or switch the VPN off (audit M1) |
 | `mullvad-exclude` | Mode `4750 root:wheel`, kept that way after upgrades by a pacman hook. Nothing here uses it |
 | IPv6 | Off for the machine, on for loopback: a sysctl file, and `ipv6.method disabled` in every Wi-Fi and cable profile of NetworkManager |
@@ -49,6 +50,36 @@ Mullvad documents two marks for manual split tunnelling:
 | Packet mark | `0x6d6f6c65` | Routing skips Mullvad's table |
 
 They are an interface Mullvad publishes, unlike the internals of `mullvad-exclude`. The watchdog and the sanity check verify that Mullvad's table still accepts the first one.
+
+## DNS
+
+`systemd-resolved` resolves every name, for `agent` too, and asks the servers in `mullvad_dns_servers` through the tunnel. Mullvad's firewall refuses DNS to any other server.
+
+Mullvad's own resolver, on the relay at `10.64.0.1`, was the setting until 2026-12-12. That day it answered SERVFAIL for whole domains, for minutes at a time and on two relays, while the tunnel lost no packet. Claude Code then stops with `ENOTFOUND` while `ping google.com` still works, which looks like a fault of the machine and is not.
+
+| `mullvad_dns_servers` | What it means |
+|---|---|
+| `9.9.9.9`, `149.112.112.112` (the setting) | Quad9, independent of the relay. It sees the queries, arriving from Mullvad's exit address, and refuses names known for malware |
+| `9.9.9.10`, `149.112.112.10` | Quad9 again, refusing nothing |
+| `[]` | Mullvad's own resolver. Queries stay on the relay, and so does a fault of its resolver |
+
+After a change, run `./deploy.sh vpn`. The sanity check fails when Mullvad's setting and `vars.yml` differ.
+
+The watchdog looks up the names in `watchdog_dns_names` every two minutes and logs the ones that stop resolving ([05-remote-access.md](05-remote-access.md)). When a program cannot find a host, **on the SER5:**
+
+```bash
+grep DNS: /var/log/ser5/net-watchdog.log
+```
+
+```bash
+mullvad dns get
+```
+
+```bash
+mullvad reconnect
+```
+
+The last command moves to another relay, which helps when the fault is on the relay.
 
 ## Everyday commands
 

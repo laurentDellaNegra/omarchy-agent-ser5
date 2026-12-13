@@ -2,12 +2,14 @@
 # Managed by omarchy-agent-ser5 (playbooks/40-remote-access.yml).
 #
 # Run every two minutes by ser5-net-watchdog.timer. It checks the three things
-# remote access depends on and repairs what it safely can:
+# remote access depends on and repairs what it safely can, then whether names
+# still resolve:
 #
 #   1. the table inet ser5 is loaded            -> reloads it
 #   2. Mullvad's firewall accepts the mark      -> cannot repair; says so
 #   3. tailscaled is connected to the tailnet   -> restarts it after several
 #                                                  failed checks in a row
+#   4. names resolve through the tunnel         -> cannot repair; says so
 #
 # Every repair is one ACTION line in the log below. The target is none.
 set -uo pipefail
@@ -16,6 +18,7 @@ LOG=/var/log/ser5/net-watchdog.log
 STATE_DIR=/run/ser5-net-watchdog
 CT_MARK="{{ mullvad_ct_mark }}"
 RESTART_AFTER="{{ watchdog_restart_after }}"
+DNS_NAMES=({% for name in watchdog_dns_names %}"{{ name }}" {% endfor %})
 LOG_KEEP_LINES=2000
 
 mkdir -p "${STATE_DIR}"
@@ -97,6 +100,28 @@ else:
             fi
             ;;
     esac
+fi
+
+# --- 4. Names resolve --------------------------------------------------------
+# Asked past resolved's cache, so the answer is the DNS servers' own, and only
+# while the tunnel is up: without it nothing resolves anyway. There is nothing
+# to repair. The log says when a name stopped resolving and for how long.
+if [[ "$(mullvad status 2>/dev/null | head -1)" == Connected* ]]; then
+    for name in "${DNS_NAMES[@]}"; do
+        fails_file="${STATE_DIR}/dns-${name}.fails"
+        fails="$(cat "${fails_file}" 2>/dev/null || echo 0)"
+        if timeout 15 resolvectl query --cache=no --legend=no -4 "${name}" >/dev/null 2>&1; then
+            if ((fails > 0)); then
+                record INFO "DNS: ${name} resolves again, after ${fails} failed check(s) in a row"
+                rm -f "${fails_file}"
+            fi
+        else
+            if ((fails == 0)); then
+                record WARN "DNS: ${name} does not resolve although the tunnel is up"
+            fi
+            echo $((fails + 1)) >"${fails_file}"
+        fi
+    done
 fi
 
 exit 0

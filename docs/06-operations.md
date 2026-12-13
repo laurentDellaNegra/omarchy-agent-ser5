@@ -9,7 +9,7 @@ The routine once every phase is deployed, and the ways back when something break
 | Health report | `sudo ser5-sanity-check`; last scheduled run in `/var/log/ser5/sanity-latest.txt` |
 | Agent notifications | `/var/log/ser5/agent-notify.log` |
 | Agent summary | `sudo ser5-agent-report` |
-| Remote access repairs | `/var/log/ser5/net-watchdog.log` |
+| Remote access repairs, names that stopped resolving | `/var/log/ser5/net-watchdog.log` |
 | Pending updates | `sudo cat /var/lib/private/ser5-update-report/latest.txt` |
 | A terminal as `agent` | `sudo ser5-agent-shell` |
 | Which phases are deployed | `ls /etc/ser5/phases` |

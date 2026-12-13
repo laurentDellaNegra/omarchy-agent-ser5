@@ -31,6 +31,7 @@ AGENT_HIDDEN=({% for path in agent_inaccessible_paths %}"{{ path }}" {% endfor %
 VNC_PORT="{{ agent_display_vnc_port }}"
 MULLVAD_GROUP="{{ mullvad_socket_group }}"
 MULLVAD_IFACE="{{ mullvad_interface }}"
+MULLVAD_DNS=({% for server in mullvad_dns_servers %}"{{ server }}" {% endfor %})
 CT_MARK="{{ mullvad_ct_mark }}"
 DISABLE_IPV6="{{ disable_ipv6 | bool | ternary('1', '0') }}"
 VPN_CHECK_URL="{{ vpn_check_url }}"
@@ -617,6 +618,35 @@ if phase_on vpn; then
     mullvad_setting "lockdown is on" '\bon\b' lockdown-mode
     mullvad_setting "the tunnel connects at boot" '\bon\b' auto-connect
     mullvad_setting "the local network is allowed, for LAN SSH" 'allow' lan
+    # The addresses in Mullvad's answer, whatever its layout, against vars.yml.
+    MULLVAD_DNS_GOT="$(mullvad dns get 2>/dev/null | python3 -c '
+import ipaddress, sys
+
+def addresses(tokens):
+    found = set()
+    for token in tokens:
+        try:
+            found.add(ipaddress.ip_address(token.strip(",")))
+        except ValueError:
+            pass
+    return found
+
+answer = sys.stdin.read()
+got = addresses(answer.split())
+if not answer.strip():
+    print("no answer from the daemon")
+elif got == addresses(sys.argv[1:]):
+    print("same")
+else:
+    print(" ".join(sorted(map(str, got))) or "those of the relay")
+' "${MULLVAD_DNS[@]}" 2>/dev/null)"
+    if [[ "${MULLVAD_DNS_GOT}" != "same" ]]; then
+        fail "Mullvad's DNS servers are not the ones in vars.yml (in use: ${MULLVAD_DNS_GOT:-unknown}); run ./deploy.sh vpn on the Mac"
+    elif [[ -z "${MULLVAD_DNS[*]}" ]]; then
+        pass "names are resolved by the Mullvad relay"
+    else
+        pass "names are resolved by ${MULLVAD_DNS[*]}, asked through the tunnel"
+    fi
 
     if systemctl show mullvad-daemon.service -p Environment --value 2>/dev/null | grep_all "MULLVAD_MANAGEMENT_SOCKET_GROUP=${MULLVAD_GROUP}"; then
         pass "Mullvad's control socket is restricted to ${MULLVAD_GROUP}"
@@ -825,6 +855,19 @@ else:
     WATCHDOG_ERRORS="$(grep -c ' ERROR ' "${WATCHDOG_LOG}" 2>/dev/null || true)"
     if [[ "${WATCHDOG_ERRORS:-0}" -gt 0 ]]; then
         warn "the watchdog logged ${WATCHDOG_ERRORS} error(s); last: $(grep ' ERROR ' "${WATCHDOG_LOG}" | tail -1)"
+    fi
+    # One WARN line each time a name stops resolving while the tunnel is up.
+    # Only the last day counts, so the report is clean again once the DNS
+    # servers are.
+    if ! grep -q 'DNS:' /usr/local/sbin/ser5-net-watchdog 2>/dev/null; then
+        warn "the installed watchdog does not look names up yet; run ./deploy.sh tailscale on the Mac"
+    else
+        WATCHDOG_DNS="$(awk -v since="$(date -u -d '24 hours ago' '+%Y-%m-%dT%H:%M:%SZ')" '$1 >= since && $2 == "WARN" && $3 == "DNS:"' "${WATCHDOG_LOG}" 2>/dev/null || true)"
+        if [[ -z "${WATCHDOG_DNS}" ]]; then
+            pass "the watchdog saw no name fail to resolve in the last 24 hours"
+        else
+            warn "a name stopped resolving $(wc -l <<<"${WATCHDOG_DNS}") time(s) in the last 24 hours; last: $(tail -1 <<<"${WATCHDOG_DNS}")"
+        fi
     fi
 fi
 

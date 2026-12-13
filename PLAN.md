@@ -148,7 +148,7 @@ A minimal Wayland compositor built for headless use was the third candidate; it 
 ```
 
 - **Inbound:** TCP 2222 from the LAN subnet and from `tailscale0`. Nothing else. No router port forwarding.
-- **Outbound:** Mullvad, auto-connect and lockdown on, LAN sharing allowed so LAN SSH survives, Mullvad DNS through `systemd-resolved`.
+- **Outbound:** Mullvad, auto-connect and lockdown on, LAN sharing allowed so LAN SSH survives, DNS through `systemd-resolved`, asked through the tunnel (Quad9 since 2026-12-12; Mullvad's own resolver before, §8).
 - **Tailscale:** tagged node, `--accept-dns=false`, `--accept-routes=false`, Tailscale SSH off, no operator. The tailnet policy grants your devices TCP 2222 on the tag and grants the tag nothing.
 
 **Causes of the drops.** Read from the Mullvad 2026.5 source; not yet confirmed on the Debian box.
@@ -168,7 +168,7 @@ A minimal Wayland compositor built for headless use was the third candidate; it 
 
 - Sleep is disabled, and the plan assumes wired Ethernet. The preflight of 2026-11-22 found the SER5 on Wi-Fi with no cable connected; everything here works on Wi-Fi, but the sanity check warns about it, because a wireless link is the likeliest remaining cause of a drop.
 - A tagged Tailscale node has no key expiry. An untagged one drops off the tailnet after 180 days.
-- `ser5-net-watchdog`, a timer that runs every two minutes. It checks that our table is loaded, that Mullvad's table still accepts the mark, and that `tailscaled` is connected. It reloads the table if it is missing, restarts `tailscaled` after several failed checks in a row, and logs each action. The sanity check reports how often it had to act; the target is never.
+- `ser5-net-watchdog`, a timer that runs every two minutes. It checks that our table is loaded, that Mullvad's table still accepts the mark, and that `tailscaled` is connected. It reloads the table if it is missing, restarts `tailscaled` after several failed checks in a row, and logs each action. The sanity check reports how often it had to act; the target is never. Since 2026-12-12 it also looks up a few names and logs the ones that stop resolving while the tunnel is up.
 
 **What it still depends on.** Mullvad's firewall accepting its own split-tunnel mark. That mark is in Mullvad's public guide, which makes it a steadier interface than the wrapper. If it changes, the watchdog and the sanity check say so, and the D7 fallback is the way out: a Mullvad WireGuard configuration on the kernel driver, routing rules with explicit priorities, and a kill switch in our own table. That costs automatic relay failover, key rotation and the `mullvad` CLI, so it is the fallback and not the default.
 
@@ -355,7 +355,7 @@ Starts with validation V2. No `--check` mode, as before.
 1. IPv6 sysctl, and IPv6 off in every NetworkManager profile.
 2. `inet ser5` and its unit, loaded before the network. It carries the agent egress rule and, ahead of Phase 5, the tailnet rules.
 3. Install `mullvad-vpn-daemon`; socket group drop-in; restrict `mullvad-exclude`.
-4. Log in, allow LAN, Mullvad DNS; connect; verify LAN SSH; then auto-connect and lockdown.
+4. Log in, allow LAN, set the DNS servers; connect; verify LAN SSH; then auto-connect and lockdown.
 
 **Done when** LAN SSH still works, the public IP is Mullvad's for both users, `mullvad status` fails when run as `agent`, and all of it survives a reboot.
 
@@ -448,6 +448,7 @@ Five points in this design rest on behaviour I could read about but not run. Eac
 | An Omarchy update reverts or conflicts with a control | Separate drop-ins; behaviour-based sanity check after every update |
 | Mullvad changes its firewall marks or split-tunnel internals | No use of `mullvad-exclude`; watchdog and sanity check assert the accept rule; the D7 fallback |
 | Tailscale changes its packet mark | Unchanged for years; V3 and the watchdog would show it |
+| The resolver on the Mullvad relay fails while the tunnel works (seen on 2026-12-12) | DNS servers independent of the relay, `mullvad_dns_servers`; the watchdog logs every name that stops resolving and the sanity check reports it |
 | A sandbox option breaks the virtual display or an agent tool | Per-option variables; V1; Phase 3 probes include a browser and a real agent CLI |
 | The agent software chosen later expects a different kind of display | The display is one unit behind one variable; §4.3 lists the alternatives |
 | Monitoring logs fill the disk, by accident or because the agent loops on a refused command | Every store is size-capped; the notification log rotates at write time; repeats are counted, not repeated; the sanity check asserts the caps |

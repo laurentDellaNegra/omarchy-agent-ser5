@@ -26,8 +26,8 @@ Each playbook leaves a marker in `/etc/ser5/phases`. A phase with a marker is te
 | Agent account, limits and sandbox | 3 | UID, no groups, no password; each blocked range; each sandbox setting |
 | Agent behaviour | 3 | Run **as `agent`**: `sudo`, `pkexec`, `su`, reading your home and `/etc/shadow`, seeing your processes, rebooting, reaching the LAN gateway. Each must be refused |
 | Agent display | 3 | Running; address published; no session on the screen; no viewer beyond loopback |
-| Mullvad, firewall table, exit | 4 | Tunnel up; lockdown on; socket restricted; `agent` cannot run `mullvad`; the agent egress rule; both accounts leave through Mullvad |
-| Tailscale, watchdog | 5 | Connected, tagged, DNS and routes off; the packet mark; the guard chain; how often the watchdog had to repair |
+| Mullvad, firewall table, exit | 4 | Tunnel up; lockdown on; the DNS servers of `vars.yml`; socket restricted; `agent` cannot run `mullvad`; the agent egress rule; both accounts leave through Mullvad |
+| Tailscale, watchdog | 5 | Connected, tagged, DNS and routes off; the packet mark; the guard chain; how often the watchdog had to repair; names that stopped resolving in the last 24 hours |
 | Agent monitoring | 7 | Audit rules loaded; monitor running; each size cap; every forbidden thing tried above produced its notification |
 | Schedule | 6 | Timer and pacman hook in place |
 
@@ -48,6 +48,7 @@ The scheduled run writes its report to `/var/log/ser5/sanity-latest.txt`. When a
 - `[FAIL] NOT refused: …` means the agent could do something it must not. Treat it as urgent.
 - `[WARN] … was removed from agent_sandbox` means you relaxed a control in `vars.yml`; it is a reminder, not a fault.
 - `[WARN] the watchdog repaired something` means remote access needed help; read `/var/log/ser5/net-watchdog.log`.
+- `[WARN] a name stopped resolving` means the DNS servers failed while the tunnel was up; the same log says when and for how long, and [04-networking.md](04-networking.md) has the choices.
 
 ## Checks only you can make
 

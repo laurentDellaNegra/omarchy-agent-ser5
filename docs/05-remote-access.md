@@ -75,8 +75,9 @@ What the policy does settle is which devices reach the SER5 at all, and that the
 | `inet ser5` is loaded | Reloads it |
 | Mullvad's table accepts the mark | Logs an error once an hour; it cannot repair this |
 | `tailscaled` is connected | After three failures in a row, restarts it. If it needs a login, says so and does not restart |
+| The names in `watchdog_dns_names` resolve, asked past the local cache while the tunnel is up | Logs one `WARN` line when a name stops resolving and one `INFO` line when it resolves again; it cannot repair this ([04-networking.md](04-networking.md), "DNS") |
 
-Each repair is one `ACTION` line. The target is none: the sanity check reports the count.
+Each repair is one `ACTION` line. The target is none: the sanity check reports the count, and the names that stopped resolving in the last 24 hours.
 
 **On the SER5:**
 

@@ -201,6 +201,15 @@ mullvad_socket_group: wheel
 # The two marks Mullvad documents for manual split tunnelling.
 mullvad_ct_mark: "0x00000f41"
 mullvad_fw_mark: "0x6d6f6c65"
+# DNS servers asked through the tunnel. Set it to [] to go back to Mullvad's
+# own resolver, the one on the relay. On 2026-12-12 that resolver answered
+# SERVFAIL for whole domains, for minutes at a time and on two relays, while
+# the tunnel lost nothing; Claude Code then stops with ENOTFOUND. These two
+# are Quad9: it sees the queries, arriving from Mullvad's exit address, and
+# refuses names known for malware (9.9.9.10 and 149.112.112.10 refuse nothing).
+mullvad_dns_servers:
+  - 9.9.9.9
+  - 149.112.112.112
 # IPv6 is switched off for the whole machine except loopback.
 disable_ipv6: true
 
@@ -219,6 +228,12 @@ tailscale_fwmark: "0x00080000"
 tailscale_fwmark_mask: "0x00ff0000"
 # Consecutive failed checks (one every two minutes) before tailscaled is restarted.
 watchdog_restart_after: 3
+# Names the watchdog looks up at every check, past the local cache, while the
+# tunnel is up. One that stops resolving is a line in its log; nothing is
+# restarted for it.
+watchdog_dns_names:
+  - api.anthropic.com
+  - github.com
 
 # --- Sanity check (Phase 6) --------------------------------------------------
 
